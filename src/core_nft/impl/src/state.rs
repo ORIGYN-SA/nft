@@ -103,6 +103,10 @@ pub struct Data {
     /// setting existed reads `false`, so its behaviour is unchanged.
     #[serde(default)]
     pub permanent: bool,
+    /// Set once at install and never changed. A canister installed before this
+    /// setting existed reads `false` and keeps its storage sub-canisters.
+    #[serde(default)]
+    pub built_in_storage: bool,
 }
 
 impl Data {
@@ -132,6 +136,7 @@ impl Data {
         vetkd_context: String,
         storage_cycles: Option<StorageCyclesConfig>,
         permanent: bool,
+        built_in_storage: bool,
     ) -> Self {
         let mut authorized_principals = vec![];
 
@@ -213,6 +218,7 @@ impl Data {
             base_url,
             custom_collection_metadata: HashMap::new(),
             permanent,
+            built_in_storage,
         }
     }
 
@@ -297,6 +303,7 @@ impl Clone for Data {
             base_url: self.base_url.clone(),
             custom_collection_metadata: self.custom_collection_metadata.clone(),
             permanent: self.permanent,
+            built_in_storage: self.built_in_storage,
         }
     }
 }

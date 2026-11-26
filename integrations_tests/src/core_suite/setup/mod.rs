@@ -58,6 +58,7 @@ pub fn test_setup_with_storage_cycles(storage_cycles: Option<StorageCyclesConfig
         vetkd_context: "vetkd_context".to_string(),
         storage_cycles,
         permanent: None,
+        built_in_storage: None,
     };
 
     test_env.build(init_args)
@@ -108,6 +109,7 @@ pub fn old_test_setup() -> TestEnv {
         vetkd_context: "vetkd_context".to_string(),
         storage_cycles: None,
         permanent: None,
+        built_in_storage: None,
     };
 
     test_env.build_old(init_args)
@@ -158,6 +160,7 @@ pub fn test_setup_atomic_batch_transfers() -> TestEnv {
         vetkd_context: "vetkd_context".to_string(),
         storage_cycles: None,
         permanent: None,
+        built_in_storage: None,
     };
 
     test_env.build(init_args)
@@ -208,6 +211,7 @@ pub fn test_setup_no_limit() -> TestEnv {
         vetkd_context: "vetkd_context".to_string(),
         storage_cycles: None,
         permanent: None,
+        built_in_storage: None,
     };
 
     test_env.build(init_args)
@@ -277,6 +281,7 @@ fn claimlink_init_args(controller: Principal) -> InitArgs {
         vetkd_context: "vetkd_context".to_string(),
         storage_cycles: None,
         permanent: None,
+        built_in_storage: None,
     };
 
     init_args

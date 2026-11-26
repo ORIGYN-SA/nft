@@ -45,4 +45,9 @@ pub struct InitArgs {
     /// is `false`.
     #[serde(default)]
     pub permanent: Option<bool>,
+    /// Keeps the collection's uploaded files in its own stable memory instead
+    /// of storage sub-canisters. Fixed for the life of the canister; `None` is
+    /// `false`.
+    #[serde(default)]
+    pub built_in_storage: Option<bool>,
 }

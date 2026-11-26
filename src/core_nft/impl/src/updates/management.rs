@@ -1033,6 +1033,7 @@ pub async fn finalize_upload(data: finalize_upload::Args) -> finalize_upload::Re
 pub fn get_collection_settings() -> management::get_collection_settings::Response {
     read_state(|state| management::get_collection_settings::CollectionSettings {
         permanent: state.data.permanent,
+        built_in_storage: state.data.built_in_storage,
     })
 }
 

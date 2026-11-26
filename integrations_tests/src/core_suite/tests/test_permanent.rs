@@ -264,7 +264,10 @@ fn test_collection_settings_report_the_install_choice() {
             permanent.collection_canister_id,
             &()
         ),
-        CollectionSettings { permanent: true }
+        CollectionSettings {
+            permanent: true,
+            built_in_storage: false,
+        }
     );
 
     let normal: TestEnv = claimlink_init_args_test_setup();
@@ -275,7 +278,10 @@ fn test_collection_settings_report_the_install_choice() {
             normal.collection_canister_id,
             &()
         ),
-        CollectionSettings { permanent: false }
+        CollectionSettings {
+            permanent: false,
+            built_in_storage: false,
+        }
     );
 }
 
@@ -295,7 +301,10 @@ fn test_permanent_survives_an_upgrade() {
 
     assert_eq!(
         get_collection_settings(pic, controller, collection_canister_id, &()),
-        CollectionSettings { permanent: true }
+        CollectionSettings {
+            permanent: true,
+            built_in_storage: false,
+        }
     );
     let result = burn_nft(pic, nft_owner1, collection_canister_id, &token_id);
     assert!(

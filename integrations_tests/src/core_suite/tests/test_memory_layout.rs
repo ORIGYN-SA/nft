@@ -151,6 +151,7 @@ fn init_args(controller: Principal) -> InitArgs {
         vetkd_context: "vetkd_context".to_string(),
         storage_cycles: None,
         permanent: None,
+        built_in_storage: None,
     }
 }
 
