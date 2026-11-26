@@ -12,6 +12,8 @@ const UPGRADES: MemoryId = MemoryId::new(2);
 pub const TOKEN_APPROVALS: MemoryId = MemoryId::new(3);
 pub const COLLECTION_APPROVALS: MemoryId = MemoryId::new(4);
 pub const METADATA: MemoryId = MemoryId::new(5);
+/// File chunks of a collection with built-in storage.
+pub const BUILT_IN_CHUNKS: MemoryId = MemoryId::new(6);
 
 pub type VM = VirtualMemory<DefaultMemoryImpl>;
 
@@ -35,6 +37,10 @@ pub fn get_upgrades_memory() -> VM {
 
 pub fn get_metadata_memory() -> VM {
     get_memory(METADATA)
+}
+
+pub fn get_built_in_chunks_memory() -> VM {
+    get_memory(BUILT_IN_CHUNKS)
 }
 
 /// Hands the ICRC3 block log its memory from this canister's manager, so one

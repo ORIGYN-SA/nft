@@ -10,6 +10,7 @@ pub use core_nft_api::types::icrc21;
 pub use core_nft_common::types::icrc7;
 pub use core_nft_common::types::management;
 
+mod built_in_storage;
 mod guards;
 mod jobs;
 pub mod lifecycle;

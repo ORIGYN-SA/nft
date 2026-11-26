@@ -1,3 +1,4 @@
+use crate::built_in_storage::BuiltInStore;
 use crate::types::nft::Icrc7Token;
 use bity_ic_canister_state_macros::canister_state;
 use bity_ic_icrc3::transaction::TransactionType;
@@ -107,6 +108,10 @@ pub struct Data {
     /// setting existed reads `false` and keeps its storage sub-canisters.
     #[serde(default)]
     pub built_in_storage: bool,
+    /// Which built-in files exist and which uploads are in flight. The bytes
+    /// themselves are in stable memory, never here.
+    #[serde(default)]
+    pub built_in_store: BuiltInStore,
 }
 
 impl Data {
@@ -219,6 +224,7 @@ impl Data {
             custom_collection_metadata: HashMap::new(),
             permanent,
             built_in_storage,
+            built_in_store: BuiltInStore::default(),
         }
     }
 
@@ -304,6 +310,7 @@ impl Clone for Data {
             custom_collection_metadata: self.custom_collection_metadata.clone(),
             permanent: self.permanent,
             built_in_storage: self.built_in_storage,
+            built_in_store: self.built_in_store.clone(),
         }
     }
 }
