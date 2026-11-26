@@ -273,11 +273,11 @@ pub struct StagedUpload {
     started_at_ns: u64,
 }
 
-/// A blob whose chunks are being deleted, `next` onwards still to go.
+/// A blob whose chunks are being deleted. `indices` are the chunks still
+/// stored: deleting a key that is not there costs as much as one that is.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Releasing {
-    chunks: u32,
-    next: u32,
+    indices: Vec<u32>,
     bytes: u64,
 }
 
@@ -592,7 +592,7 @@ impl BuiltInStore {
             kind: upload.kind,
         };
         if let Some(old) = self.files.insert(key.to_string(), file) {
-            self.queue_release(old.blob, old.layout.count(), old.size);
+            self.queue_release(old.blob, (0..old.layout.count()).collect(), old.size);
         }
         Ok(())
     }
@@ -602,7 +602,8 @@ impl BuiltInStore {
     pub fn discard_staged(&mut self, path: &str) -> bool {
         match self.staged.remove(storage_key(path)) {
             Some(upload) => {
-                self.queue_release(upload.blob, upload.expected_chunks, upload.file_size);
+                let indices = upload.received.keys().copied().collect();
+                self.queue_release(upload.blob, indices, upload.file_size);
                 true
             }
             None => false,
@@ -616,7 +617,7 @@ impl BuiltInStore {
         let staged = self.discard_staged(key);
         match self.files.remove(key) {
             Some(file) => {
-                self.queue_release(file.blob, file.layout.count(), file.size);
+                self.queue_release(file.blob, (0..file.layout.count()).collect(), file.size);
                 true
             }
             None => staged,
@@ -641,15 +642,12 @@ impl BuiltInStore {
     ) -> bool {
         while let Some(blob) = self.releasing.keys().next().copied() {
             let releasing = self.releasing.get_mut(&blob).expect("key just read");
-            while releasing.next < releasing.chunks {
+            while let Some(index) = releasing.indices.last().copied() {
                 if !keep_going() {
                     return false;
                 }
-                chunks.remove(ChunkKey {
-                    blob,
-                    index: releasing.next,
-                });
-                releasing.next += 1;
+                chunks.remove(ChunkKey { blob, index });
+                releasing.indices.pop();
             }
             self.releasing.remove(&blob);
         }
@@ -683,15 +681,10 @@ impl BuiltInStore {
         blob
     }
 
-    fn queue_release(&mut self, blob: u64, chunks: u32, bytes: u64) {
-        self.releasing.insert(
-            blob,
-            Releasing {
-                chunks,
-                next: 0,
-                bytes,
-            },
-        );
+    fn queue_release(&mut self, blob: u64, indices: Vec<u32>, bytes: u64) {
+        if !indices.is_empty() {
+            self.releasing.insert(blob, Releasing { indices, bytes });
+        }
     }
 }
 

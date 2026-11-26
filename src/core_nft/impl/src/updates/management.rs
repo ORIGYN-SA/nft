@@ -4,6 +4,7 @@ use crate::guards::{
     caller_has_update_metadata_permission, caller_has_update_uploads_permission, GuardManagement,
 };
 use crate::state::{icrc3_add_transaction, mutate_state, read_state, InternalFilestorageData};
+use crate::updates::built_in_uploads;
 use crate::types::metadata::__METADATA;
 use crate::types::nft::Icrc7Token;
 use crate::utils::{check_memo, check_metadata_batch, update_token_meta};
@@ -758,6 +759,12 @@ pub async fn burn_nft(token_id: Nat) -> management::burn_nft::Response {
         files
     });
 
+    // Files kept in this collection's own memory are freed with the token
+    // below; only those in a storage canister need a call.
+    let (built_in_files, private_files): (Vec<_>, Vec<_>) = private_files
+        .into_iter()
+        .partition(|(canister_id, _)| built_in_uploads::is_built_in(*canister_id));
+
     let mut sub_canister_manager = read_state(|state| state.data.sub_canister_manager.clone());
     for (canister_id, storage_path) in private_files {
         if let Some(canister) = sub_canister_manager.get_canister(canister_id) {
@@ -775,7 +782,13 @@ pub async fn burn_nft(token_id: Nat) -> management::burn_nft::Response {
             .private_content_system
             .nft_private
             .remove(&token_id);
+        for (_, storage_path) in &built_in_files {
+            state.data.built_in_store.discard_file(storage_path);
+        }
     });
+    if !built_in_files.is_empty() {
+        crate::built_in_storage::release_now_or_later();
+    }
 
     Ok(())
 }
@@ -797,6 +810,10 @@ pub async fn init_upload(data: core_nft_api::InitUploadArgs) -> core_nft_api::In
             .public_content_system
             .init_upload_validate(&data.file_path, data.file_size)
     })?;
+
+    if read_state(|state| state.data.built_in_storage) {
+        return built_in_uploads::init_upload(data);
+    }
 
     let timestamp = ic_cdk::api::time();
     let mut sub_canister_manager = read_state(|state| state.data.sub_canister_manager.clone());
@@ -868,6 +885,10 @@ pub async fn store_chunk(data: management::store_chunk::Args) -> management::sto
             return Err(management::store_chunk::StoreChunkError::UploadNotInitialized);
         }
     };
+
+    if built_in_uploads::is_built_in(canister_id) {
+        return built_in_uploads::store_chunk(data);
+    }
 
     let canister: StorageCanister = match read_state(|state| {
         state
@@ -943,6 +964,10 @@ pub async fn finalize_upload(data: finalize_upload::Args) -> finalize_upload::Re
             return Err(finalize_upload::FinalizeUploadError::UploadNotStarted);
         }
     };
+
+    if built_in_uploads::is_built_in(canister_id) {
+        return built_in_uploads::finalize_upload(data, media_path, init_timestamp);
+    }
 
     let canister: StorageCanister = match read_state(|state| {
         state
@@ -1145,6 +1170,10 @@ pub async fn cancel_upload(data: cancel_upload::Args) -> cancel_upload::Response
             return Err(cancel_upload::CancelUploadError::UploadNotInitialized);
         }
     };
+
+    if built_in_uploads::is_built_in(canister_id) {
+        return built_in_uploads::cancel_upload(data, key_to_remove);
+    }
 
     let canister: StorageCanister = match read_state(|state| {
         state
