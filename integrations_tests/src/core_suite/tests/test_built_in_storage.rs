@@ -310,6 +310,21 @@ fn header<'a>(response: &'a HttpStreamingResponse, name: &str) -> Option<&'a str
         .map(|(_, value)| value.as_str())
 }
 
+/// Asserts a file response carries what a page embedding it needs, as a
+/// storage canister's responses do.
+fn assert_embeddable(response: &HttpStreamingResponse) {
+    assert_eq!(
+        header(response, "cross-origin-resource-policy"),
+        Some("cross-origin")
+    );
+    assert!(
+        header(response, "content-security-policy")
+            .is_some_and(|csp| csp.contains("media-src 'self' blob: data:")),
+        "no media-src in {:?}",
+        header(response, "content-security-policy")
+    );
+}
+
 /// A raw GET of `path`, its whole body read by following the streaming
 /// callbacks, and how many callbacks that took.
 fn read_raw(
@@ -447,6 +462,7 @@ fn test_built_in_public_file_is_streamed_over_several_slices_on_raw() {
         Some("public, max-age=31536000, immutable")
     );
     assert_eq!(header(&response, "accept-ranges"), Some("bytes"));
+    assert_embeddable(&response);
     assert_eq!(header(&response, "content-length"), None);
 
     let (rt, http_gateway) = setup_http_client(pic);
@@ -529,6 +545,7 @@ fn test_built_in_range_request_is_answered_with_partial_content() {
     assert_eq!(header(&response, "content-length"), Some("31"));
     assert_eq!(response.body.to_vec(), bytes[start..=end].to_vec());
     assert!(response.streaming_strategy.is_none());
+    assert_embeddable(&response);
 
     // An open range is cut to one slice.
     let response = http_query(

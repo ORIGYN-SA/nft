@@ -19,8 +19,8 @@ use ic_http_certification::{
 use serde_bytes::ByteBuf;
 
 use crate::built_in_storage::serving::{
-    content_type_for_path, parse_range, IMMUTABLE_CACHE_CONTROL, REVALIDATE_CACHE_CONTROL,
-    SLICE_BYTES,
+    content_type_for_path, file_headers, parse_range, IMMUTABLE_CACHE_CONTROL,
+    REVALIDATE_CACHE_CONTROL, SLICE_BYTES,
 };
 use crate::built_in_storage::{with_chunks, FileKind};
 use crate::state::{mutate_state, read_state, RuntimeState};
@@ -103,7 +103,7 @@ fn serve_built_in_file(req: &HttpRequest, path: &str) -> HttpStreamingResponse {
         FileKind::Public => IMMUTABLE_CACHE_CONTROL,
         FileKind::Private => REVALIDATE_CACHE_CONTROL,
     };
-    let mut headers = get_asset_headers(vec![
+    let mut headers = file_headers(vec![
         ("content-type".to_string(), content_type.to_string()),
         ("cache-control".to_string(), cache_control.to_string()),
         ("accept-ranges".to_string(), "bytes".to_string()),

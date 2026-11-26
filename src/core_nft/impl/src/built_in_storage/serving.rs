@@ -11,6 +11,41 @@ pub const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 /// must check back rather than keep bytes the new key cannot open.
 pub const REVALIDATE_CACHE_CONTROL: &str = "public, no-cache";
 
+/// The headers of a built-in file response: the set a storage canister sends
+/// with its files, then `additional`.
+///
+/// It differs from the collection's own set in two places a page embedding
+/// the file depends on. `media-src` lets audio and video load from blob and
+/// data URLs, and `cross-origin-resource-policy: cross-origin` lets a page
+/// that requires CORP, any cross-origin isolated app, embed the file.
+pub fn file_headers(additional: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = [
+        (
+            "strict-transport-security",
+            "max-age=31536000; includeSubDomains",
+        ),
+        ("x-frame-options", "DENY"),
+        ("x-content-type-options", "nosniff"),
+        (
+            "content-security-policy",
+            "default-src 'self'; img-src 'self' data:; media-src 'self' blob: data:; form-action 'self'; object-src 'none'; frame-ancestors 'none'; upgrade-insecure-requests; block-all-mixed-content",
+        ),
+        ("referrer-policy", "no-referrer"),
+        (
+            "permissions-policy",
+            "accelerometer=(),ambient-light-sensor=(),autoplay=(),battery=(),camera=(),display-capture=(),document-domain=(),encrypted-media=(),fullscreen=(),gamepad=(),geolocation=(),gyroscope=(),layout-animations=(self),legacy-image-formats=(self),magnetometer=(),microphone=(),midi=(),oversized-images=(self),payment=(),picture-in-picture=(),publickey-credentials-get=(),speaker-selection=(),sync-xhr=(self),unoptimized-images=(self),unsized-media=(self),usb=(),screen-wake-lock=(),web-share=(),xr-spatial-tracking=()",
+        ),
+        ("cross-origin-embedder-policy", "require-corp"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "cross-origin"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .collect();
+    headers.extend(additional);
+    headers
+}
+
 /// The first and last byte a `Range` header asks for, at most [SLICE_BYTES]
 /// of them. `None` when the header cannot be honoured, and the whole file is
 /// served instead.
@@ -102,6 +137,27 @@ pub fn content_type_for_path(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn file_headers_let_other_origins_embed_media() {
+        let headers = file_headers(vec![("content-type".to_string(), "video/mp4".to_string())]);
+        assert_eq!(
+            header(&headers, "cross-origin-resource-policy"),
+            Some("cross-origin")
+        );
+        assert!(header(&headers, "content-security-policy")
+            .unwrap()
+            .contains("media-src 'self' blob: data:;"));
+        assert_eq!(header(&headers, "content-type"), Some("video/mp4"));
+        assert_eq!(headers.last().unwrap().0, "content-type");
+    }
 
     #[test]
     fn a_closed_range_is_served_as_asked() {
