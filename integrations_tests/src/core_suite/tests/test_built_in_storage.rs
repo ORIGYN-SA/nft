@@ -864,6 +864,49 @@ fn test_built_in_public_file_cannot_be_replaced() {
     assert_eq!(chunk_count(pic, collection), 2);
 }
 
+/// A browser removes dot segments and turns backslashes into slashes, and
+/// the request path is percent-decoded once, so a file stored under such a
+/// key could never be reached. It is refused at init instead.
+#[test]
+fn test_built_in_refuses_paths_a_request_cannot_reach() {
+    let mut test_env: TestEnv = built_in_test_setup();
+    let TestEnv {
+        ref mut pic,
+        collection_canister_id: collection,
+        controller,
+        ..
+    } = test_env;
+
+    for path in [
+        "a/./b.png",
+        "a/../b.png",
+        "a\\b.png",
+        "x%41.png",
+        "metrics",
+        "a?b.png",
+    ] {
+        let result = init_upload(
+            pic,
+            controller,
+            collection,
+            &init_upload::Args {
+                file_path: path.to_string(),
+                file_hash: None,
+                file_size: 10,
+                chunk_size: None,
+            },
+        );
+        assert!(
+            matches!(&result, Err(InitUploadError::StorageCanisterError(message)) if message == "InvalidFilePath"),
+            "{path:?}: expected InvalidFilePath, got {result:?}"
+        );
+        assert!(matches!(
+            upload_status(pic, controller, collection, path),
+            Err(GetUploadStatusError::UploadNotFound)
+        ));
+    }
+}
+
 #[test]
 fn test_built_in_collection_never_creates_a_storage_canister() {
     let mut test_env: TestEnv = built_in_test_setup();

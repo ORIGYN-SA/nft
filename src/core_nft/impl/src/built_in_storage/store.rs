@@ -328,16 +328,23 @@ pub fn storage_key(path: &str) -> &str {
 }
 
 /// Refuses a path a request could never reach: empty, too long, carrying a
-/// character URLs reserve or a control character, climbing with `..`, or one
-/// `http_request` answers itself.
+/// character URLs reserve or a control character, a `.` or `..` segment, or
+/// one `http_request` answers itself.
+///
+/// Browsers drop dot segments and turn a backslash into a slash before the
+/// request leaves, and the request path is percent-decoded once on arrival,
+/// so a key with any of those would be stored but answer 404.
 pub fn validate_key(key: &str) -> Result<(), BeginError> {
     if key.is_empty() || key.len() > MAX_PATH_LEN {
         return Err(BeginError::InvalidPath);
     }
-    if key.chars().any(|c| c == '?' || c == '#' || c.is_control()) {
+    if key
+        .chars()
+        .any(|c| matches!(c, '?' | '#' | '\\' | '%') || c.is_control())
+    {
         return Err(BeginError::InvalidPath);
     }
-    if key.split('/').any(|segment| segment == "..") {
+    if key.split('/').any(|segment| segment == "." || segment == "..") {
         return Err(BeginError::InvalidPath);
     }
     if RESERVED_PATHS.contains(&key) {
@@ -789,8 +796,10 @@ mod tests {
         assert_eq!(validate_key("12/image.png"), Ok(()));
         assert_eq!(validate_key("p/0123abcd"), Ok(()));
         assert_eq!(validate_key("a..b/c"), Ok(()));
+        assert_eq!(validate_key("v1.2/.hidden/file.tar.gz"), Ok(()));
         for bad in [
             "", "a/../b", "..", "a?b", "a#b", "a\nb", "a\u{7}b", "logs", "metrics", "traces",
+            "a/./b.png", "./a", "a/.", ".", "a\\b.png", "x%41.png", "100%.png",
         ] {
             assert_eq!(validate_key(bad), Err(BeginError::InvalidPath), "{bad:?}");
         }
