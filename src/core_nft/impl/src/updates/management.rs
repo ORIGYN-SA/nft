@@ -948,21 +948,15 @@ pub async fn finalize_upload(data: finalize_upload::Args) -> finalize_upload::Re
             .public_content_system
             .get_public_file_by_path(&data.file_path)
     }) {
-        Some(data) => match data.state {
-            UploadState::Init | UploadState::ReuploadInit | UploadState::InitReupload => {
-                return Err(finalize_upload::FinalizeUploadError::UploadNotStarted);
-            }
-            UploadState::InProgress
-            | UploadState::ChunkReupload
-            | UploadState::FinalizeReupload => (
+        Some(data) => {
+            let expected_chunks = data.pending_upload.as_ref().map(|p| p.expected_chunks);
+            finalize_gate(&data.state, expected_chunks)?;
+            (
                 data.created_at_ns,
                 data.storage_path,
                 data.storage_canister_id,
-            ),
-            UploadState::Finalized => {
-                return Err(finalize_upload::FinalizeUploadError::UploadAlreadyFinalized);
-            }
-        },
+            )
+        }
         None => {
             return Err(finalize_upload::FinalizeUploadError::UploadNotStarted);
         }
@@ -1056,6 +1050,26 @@ pub async fn finalize_upload(data: finalize_upload::Args) -> finalize_upload::Re
     let url = construct_url(&main_canister_id, &path);
 
     Ok(finalize_upload::FinalizeUploadResp { url })
+}
+
+/// Whether an upload in `state` can be finalized now.
+///
+/// An upload leaves `Init` with its first chunk, and an empty file has none:
+/// it declares zero chunks and is finished while still in `Init`.
+fn finalize_gate(
+    state: &UploadState,
+    expected_chunks: Option<usize>,
+) -> Result<(), finalize_upload::FinalizeUploadError> {
+    match state {
+        UploadState::Init if expected_chunks == Some(0) => Ok(()),
+        UploadState::Init | UploadState::ReuploadInit | UploadState::InitReupload => {
+            Err(finalize_upload::FinalizeUploadError::UploadNotStarted)
+        }
+        UploadState::InProgress | UploadState::ChunkReupload | UploadState::FinalizeReupload => {
+            Ok(())
+        }
+        UploadState::Finalized => Err(finalize_upload::FinalizeUploadError::UploadAlreadyFinalized),
+    }
 }
 
 /// Settings fixed when the collection was installed. Public, so indexers and
@@ -1292,4 +1306,40 @@ pub fn __get_public_entry_test(
             .get_nft_public_entry(args.token_id, &args.entry_name)
             .map_err(|e| e.to_string())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{finalize_gate, finalize_upload::FinalizeUploadError, UploadState};
+
+    #[test]
+    fn an_empty_file_finalizes_from_init() {
+        assert!(finalize_gate(&UploadState::Init, Some(0)).is_ok());
+    }
+
+    #[test]
+    fn a_file_with_chunks_does_not_finalize_before_its_first_chunk() {
+        assert!(matches!(
+            finalize_gate(&UploadState::Init, Some(1)),
+            Err(FinalizeUploadError::UploadNotStarted)
+        ));
+        assert!(matches!(
+            finalize_gate(&UploadState::Init, None),
+            Err(FinalizeUploadError::UploadNotStarted)
+        ));
+        assert!(matches!(
+            finalize_gate(&UploadState::ReuploadInit, Some(0)),
+            Err(FinalizeUploadError::UploadNotStarted)
+        ));
+    }
+
+    #[test]
+    fn uploads_in_progress_finalize_and_finished_ones_do_not() {
+        assert!(finalize_gate(&UploadState::InProgress, Some(3)).is_ok());
+        assert!(finalize_gate(&UploadState::ChunkReupload, Some(3)).is_ok());
+        assert!(matches!(
+            finalize_gate(&UploadState::Finalized, None),
+            Err(FinalizeUploadError::UploadAlreadyFinalized)
+        ));
+    }
 }

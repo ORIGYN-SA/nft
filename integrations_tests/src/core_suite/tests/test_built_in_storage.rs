@@ -549,6 +549,35 @@ fn test_built_in_upload_without_a_hash_is_accepted() {
     assert_served(pic, collection, "/p/0123abcd", &bytes);
 }
 
+/// An empty file declares no chunks, so it is finalized straight from `Init`.
+#[test]
+fn test_built_in_empty_file_is_finalized_and_served() {
+    let mut test_env: TestEnv = built_in_test_setup();
+    let TestEnv {
+        ref mut pic,
+        collection_canister_id: collection,
+        controller,
+        ..
+    } = test_env;
+
+    let url = upload(pic, controller, collection, "notes/empty.txt", &[]);
+    assert_eq!(
+        url,
+        format!("http://{}.localhost:4943/notes/empty.txt", collection)
+    );
+    assert!(matches!(
+        upload_status(pic, controller, collection, "notes/empty.txt"),
+        Ok(UploadState::Finalized)
+    ));
+
+    let (response, body, callbacks) = read_raw(pic, collection, "/notes/empty.txt");
+    assert_eq!(response.status_code, 200);
+    assert!(body.is_empty());
+    assert_eq!(callbacks, 0);
+    assert_eq!(header(&response, "content-type"), Some("text/plain"));
+    assert_eq!(chunk_count(pic, collection), 0);
+}
+
 #[test]
 fn test_built_in_range_request_is_answered_with_partial_content() {
     let mut test_env: TestEnv = built_in_test_setup();
