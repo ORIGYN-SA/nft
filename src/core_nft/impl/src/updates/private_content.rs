@@ -2,6 +2,7 @@ use crate::guards::{caller_has_update_uploads_permission, GuardManagement};
 use crate::state::mutate_state;
 use crate::state::read_state;
 use crate::updates::built_in_uploads;
+use crate::utils::same_storage_path;
 pub use core_nft_api::__get_premint_entry_test;
 pub use core_nft_api::__get_private_entry_test;
 pub use core_nft_api::cancel_private_content_upload;
@@ -231,12 +232,17 @@ pub async fn store_private_content_chunk(
         }
     })?;
 
+    // The path goes to the storage, so it must be the entry's own: another
+    // one would write into whatever upload holds it.
+    if !same_storage_path(&args.storage_path, &entry_path) {
+        return Err(store_private_content_chunk::StorePrivateContentChunkError::NotFound);
+    }
+
     if built_in_uploads::is_built_in(canister_id) {
         let token_and_entry = args.token_id_opt.as_ref().zip(args.entry_name.as_deref());
         return built_in_uploads::store_private_chunk(
             token_and_entry,
             &args.plaintext_hash,
-            &args.storage_path,
             &entry_path,
             chunk_index,
             chunk_data,
@@ -361,14 +367,14 @@ pub async fn finalize_private_content_upload(
         }
     })?;
 
+    // Finalizing another path would finish whatever upload holds it.
+    if !same_storage_path(&args.storage_path, &entry_path) {
+        return Err(finalize_private_content_upload::FinalizePrivateContentUploadError::NotFound);
+    }
+
     if built_in_uploads::is_built_in(canister_id) {
         let token_and_entry = args.token_id_opt.as_ref().zip(args.entry_name.as_deref());
-        return built_in_uploads::finalize_private(
-            token_and_entry,
-            &args.hash,
-            &args.storage_path,
-            &entry_path,
-        );
+        return built_in_uploads::finalize_private(token_and_entry, &args.hash, &entry_path);
     }
 
     let canister = read_state(|state| {
@@ -452,16 +458,22 @@ pub async fn cancel_private_content_upload(
         cancel_private_content_upload::CancelPrivateContentUploadError::ConcurrentManagementCall
     })?;
 
-    let canister_id = read_state(|state| {
+    let (canister_id, entry_path) = read_state(|state| {
         let entry = state.data.private_content_system.temp_file_cache.get(&args.entry_hash)
             .ok_or(cancel_private_content_upload::CancelPrivateContentUploadError::UploadNotInitialized)?;
-        Ok::<_, cancel_private_content_upload::CancelPrivateContentUploadError>(
+        Ok::<_, cancel_private_content_upload::CancelPrivateContentUploadError>((
             entry.storage_canister_id,
-        )
+            entry.storage_path.clone(),
+        ))
     })?;
 
+    // Cancelling another path would drop whatever upload holds it.
+    if !same_storage_path(&args.storage_path, &entry_path) {
+        return Err(cancel_private_content_upload::CancelPrivateContentUploadError::InvalidFilePath);
+    }
+
     if built_in_uploads::is_built_in(canister_id) {
-        return built_in_uploads::cancel_private(&args.entry_hash, &args.storage_path);
+        return built_in_uploads::cancel_private(&args.entry_hash);
     }
 
     let canister = read_state(|state| state.data.sub_canister_manager.get_canister(canister_id))

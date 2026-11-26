@@ -9,10 +9,10 @@
 //! HTTP gateway to show it assembles a streamed body the same way.
 
 use crate::client::core_nft::{
-    __get_private_entry_test, burn_nft, cancel_upload, finalize_private_content_upload,
-    finalize_upload, get_collection_settings, get_upload_status, icrc3_get_blocks,
-    icrc7_token_metadata, init_private_content_upload, init_upload, mint, set_readers, store_chunk,
-    store_private_content_chunk, update_nft_metadata,
+    __get_private_entry_test, burn_nft, cancel_private_content_upload, cancel_upload,
+    finalize_private_content_upload, finalize_upload, get_collection_settings, get_upload_status,
+    icrc3_get_blocks, icrc7_token_metadata, init_private_content_upload, init_upload, mint,
+    set_readers, store_chunk, store_private_content_chunk, update_nft_metadata,
 };
 use crate::client::pocket::{execute_query, execute_update};
 use crate::core_suite::setup::setup::TestEnv;
@@ -28,8 +28,11 @@ use bity_ic_storage_canister_api::queries::http_request::{
 use bity_ic_storage_canister_api::types::storage::UploadState;
 use bity_ic_types::BuildVersion;
 use candid::{Nat, Principal};
+use core_nft_api::cancel_private_content_upload::CancelPrivateContentUploadError;
+use core_nft_api::finalize_private_content_upload::FinalizePrivateContentUploadError;
 use core_nft_api::lifecycle::Args;
 use core_nft_api::post_upgrade::UpgradeArgs;
+use core_nft_api::store_private_content_chunk::StorePrivateContentChunkError;
 use core_nft_common::types::management::burn_nft::BurnNftError;
 use core_nft_common::types::management::finalize_upload::FinalizeUploadError;
 use core_nft_common::types::management::get_collection_settings::CollectionSettings;
@@ -142,9 +145,9 @@ fn upload(
     .url
 }
 
-/// Uploads a private file of `bytes` at `path`, unminted. Private content is
-/// AES ciphertext, so its size has to be a multiple of 16.
-fn upload_private(
+/// Declares a private file of `bytes` at `path`. Private content is AES
+/// ciphertext, so its size has to be a multiple of 16.
+fn init_private(
     pic: &mut PocketIc,
     sender: Principal,
     collection: Principal,
@@ -174,6 +177,16 @@ fn upload_private(
         },
     )
     .expect("init_private_content_upload");
+}
+
+fn store_private(
+    pic: &mut PocketIc,
+    sender: Principal,
+    collection: Principal,
+    path: &str,
+    plaintext_hash: [u8; 32],
+    bytes: &[u8],
+) -> Result<(), StorePrivateContentChunkError> {
     for (index, chunk) in bytes.chunks(MIB).enumerate() {
         store_private_content_chunk(
             pic,
@@ -187,9 +200,18 @@ fn upload_private(
                 chunk_index: Nat::from(index as u64),
                 chunk_data: ByteBuf::from(chunk.to_vec()),
             },
-        )
-        .expect("store_private_content_chunk");
+        )?;
     }
+    Ok(())
+}
+
+fn finalize_private(
+    pic: &mut PocketIc,
+    sender: Principal,
+    collection: Principal,
+    path: &str,
+    plaintext_hash: [u8; 32],
+) -> Result<(), FinalizePrivateContentUploadError> {
     finalize_private_content_upload(
         pic,
         sender,
@@ -201,7 +223,22 @@ fn upload_private(
             storage_path: path.to_string(),
         },
     )
-    .expect("finalize_private_content_upload");
+}
+
+/// Uploads a private file of `bytes` at `path`, unminted.
+fn upload_private(
+    pic: &mut PocketIc,
+    sender: Principal,
+    collection: Principal,
+    path: &str,
+    plaintext_hash: [u8; 32],
+    bytes: &[u8],
+) {
+    init_private(pic, sender, collection, path, plaintext_hash, bytes);
+    store_private(pic, sender, collection, path, plaintext_hash, bytes)
+        .expect("store_private_content_chunk");
+    finalize_private(pic, sender, collection, path, plaintext_hash)
+        .expect("finalize_private_content_upload");
 }
 
 /// Mints one token to `owner` carrying the given public and private entries.
@@ -1087,6 +1124,66 @@ fn test_built_in_abandoned_upload_is_collected() {
         upload_status(pic, controller, collection, "late.bin"),
         Err(GetUploadStatusError::UploadNotFound)
     ));
+}
+
+/// A private chunk, finalize or cancel names the storage path it acts on. It
+/// must be the entry's own, on storage canisters as in the built-in store, or
+/// one entry's calls would reach another upload.
+#[test]
+fn test_private_calls_refuse_another_entrys_storage_path() {
+    let setups: [(&str, fn() -> TestEnv); 2] = [
+        ("storage canister", claimlink_init_args_test_setup),
+        ("built-in", built_in_test_setup),
+    ];
+    for (kind, setup) in setups {
+        let mut test_env = setup();
+        let TestEnv {
+            ref mut pic,
+            collection_canister_id: collection,
+            controller,
+            ..
+        } = test_env;
+
+        let (hash_a, hash_b) = (sha256(b"a"), sha256(b"b"));
+        let (bytes_a, bytes_b) = (pattern(64, 19), pattern(64, 20));
+        init_private(pic, controller, collection, "p/a.bin", hash_a, &bytes_a);
+        init_private(pic, controller, collection, "p/b.bin", hash_b, &bytes_b);
+
+        let stored = store_private(pic, controller, collection, "p/b.bin", hash_a, &bytes_a);
+        assert!(
+            matches!(stored, Err(StorePrivateContentChunkError::NotFound)),
+            "{kind}: a chunk for a was written to b's path: {stored:?}"
+        );
+        let finalized = finalize_private(pic, controller, collection, "p/b.bin", hash_a);
+        assert!(
+            matches!(finalized, Err(FinalizePrivateContentUploadError::NotFound)),
+            "{kind}: a was finalized at b's path: {finalized:?}"
+        );
+        let cancelled = cancel_private_content_upload(
+            pic,
+            controller,
+            collection,
+            &core_nft_api::cancel_private_content_upload::Args {
+                entry_hash: hash_a,
+                storage_path: "p/b.bin".to_string(),
+            },
+        );
+        assert!(
+            matches!(
+                cancelled,
+                Err(CancelPrivateContentUploadError::InvalidFilePath)
+            ),
+            "{kind}: a was cancelled at b's path: {cancelled:?}"
+        );
+
+        // Both uploads are intact and finish at their own paths.
+        for (path, hash, bytes) in [("p/a.bin", hash_a, &bytes_a), ("p/b.bin", hash_b, &bytes_b)] {
+            store_private(pic, controller, collection, path, hash, bytes)
+                .unwrap_or_else(|e| panic!("{kind}: {path}: {e:?}"));
+            finalize_private(pic, controller, collection, path, hash)
+                .unwrap_or_else(|e| panic!("{kind}: {path}: {e:?}"));
+        }
+    }
 }
 
 #[test]

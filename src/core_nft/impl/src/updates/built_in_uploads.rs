@@ -330,20 +330,15 @@ pub fn init_private_reupload(
     })
 }
 
-/// Stores one chunk of a private upload or reupload. `entry_path` is the
-/// entry's own storage path: a chunk naming another path is refused rather
-/// than written into whatever upload that path belongs to.
+/// Stores one chunk of a private upload or reupload at the entry's own
+/// storage path, which the caller has checked the request names.
 pub fn store_private_chunk(
     token_and_entry: Option<(&Nat, &str)>,
     plaintext_hash: &Sha256Hash,
-    requested_path: &str,
     entry_path: &str,
     chunk_index: usize,
     chunk_data: Vec<u8>,
 ) -> Result<(), StorePrivateContentChunkError> {
-    if store::storage_key(requested_path) != store::storage_key(entry_path) {
-        return Err(StorePrivateContentChunkError::NotFound);
-    }
     let index =
         u32::try_from(chunk_index).map_err(|_| StorePrivateContentChunkError::InvalidChunk)?;
 
@@ -383,13 +378,8 @@ pub fn store_private_chunk(
 pub fn finalize_private(
     token_and_entry: Option<(&Nat, &str)>,
     hash: &Sha256Hash,
-    requested_path: &str,
     entry_path: &str,
 ) -> Result<(), FinalizePrivateContentUploadError> {
-    if store::storage_key(requested_path) != store::storage_key(entry_path) {
-        return Err(FinalizePrivateContentUploadError::NotFound);
-    }
-
     mutate_state(|state| {
         with_chunks(|chunks| state.data.built_in_store.finalize(chunks, entry_path)).map_err(
             |error| match error {
@@ -419,10 +409,7 @@ pub fn finalize_private(
 }
 
 /// Cancels a private upload that has not been finalized and frees its chunks.
-pub fn cancel_private(
-    entry_hash: &Sha256Hash,
-    requested_path: &str,
-) -> Result<(), CancelPrivateContentUploadError> {
+pub fn cancel_private(entry_hash: &Sha256Hash) -> Result<(), CancelPrivateContentUploadError> {
     mutate_state(|state| {
         let entry = state
             .data
@@ -430,9 +417,6 @@ pub fn cancel_private(
             .temp_file_cache
             .get(entry_hash)
             .ok_or(CancelPrivateContentUploadError::UploadNotInitialized)?;
-        if store::storage_key(requested_path) != store::storage_key(&entry.storage_path) {
-            return Err(CancelPrivateContentUploadError::InvalidFilePath);
-        }
         if entry.status != PrivateContentStatus::PendingUpload {
             return Err(CancelPrivateContentUploadError::UploadAlreadyFinalized);
         }
