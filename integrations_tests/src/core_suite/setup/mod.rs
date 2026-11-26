@@ -238,6 +238,25 @@ pub fn permanent_test_setup() -> TestEnv {
     test_env.build(init_args)
 }
 
+/// The claimlink-style collection above, keeping its files in its own stable
+/// memory.
+pub fn built_in_test_setup() -> TestEnv {
+    let mut test_env = TestEnvBuilder::new();
+    let mut init_args = claimlink_init_args(test_env.controller);
+    init_args.built_in_storage = Some(true);
+    test_env.build(init_args)
+}
+
+/// The claimlink-style collection above, permanent and keeping its files in
+/// its own stable memory.
+pub fn built_in_permanent_test_setup() -> TestEnv {
+    let mut test_env = TestEnvBuilder::new();
+    let mut init_args = claimlink_init_args(test_env.controller);
+    init_args.permanent = Some(true);
+    init_args.built_in_storage = Some(true);
+    test_env.build(init_args)
+}
+
 fn claimlink_init_args(controller: Principal) -> InitArgs {
     let mut user_permissions = HashMap::new();
     user_permissions.insert(
