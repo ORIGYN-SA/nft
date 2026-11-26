@@ -19,7 +19,7 @@ use ic_http_certification::{
 use serde_bytes::ByteBuf;
 
 use crate::built_in_storage::serving::{
-    content_type_for_path, file_headers, parse_range, IMMUTABLE_CACHE_CONTROL,
+    content_type_for_path, file_headers, parse_range, raw_url, IMMUTABLE_CACHE_CONTROL,
     REVALIDATE_CACHE_CONTROL, SLICE_BYTES,
 };
 use crate::built_in_storage::{with_chunks, FileKind};
@@ -204,7 +204,12 @@ async fn http_request_update(req: HttpUpdateRequest<'static>) -> HttpUpdateRespo
     // A built-in file is served on the raw domain, never through the router.
     // Registering its redirect would put a self-redirect in the router and in
     // `media_redirections`, which survives upgrades.
-    if let Some(url) = read_state(|state| built_in_raw_url(state, &path)) {
+    let host = req
+        .headers()
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.as_str());
+    if let Some(url) = read_state(|state| built_in_raw_url(state, &path, host)) {
         return HttpUpdateResponse::from(redirect_to(url));
     }
 
@@ -222,33 +227,19 @@ async fn http_request_update(req: HttpUpdateRequest<'static>) -> HttpUpdateRespo
 }
 
 /// The raw-domain URL of a built-in file, or `None` if the store does not
-/// hold the path.
-///
-/// It is the URL `finalize_upload` handed out when that one is on a raw
-/// domain. A `base_url` on the certified domain, or the default local test
-/// URL, would send the browser straight back here, so those fall back to the
-/// collection's own raw host.
-fn built_in_raw_url(state: &RuntimeState, path: &str) -> Option<String> {
+/// hold the path. See [raw_url] for how the host is chosen.
+fn built_in_raw_url(
+    state: &RuntimeState,
+    path: &str,
+    request_host: Option<&str>,
+) -> Option<String> {
     if !state.data.built_in_store.holds(path) {
         return None;
     }
     let this = ic_cdk::api::canister_self();
     let path = normalize_media_path(path);
     let rendered = render_media_url_from_state(state, this, &path);
-    if host_of(&rendered).contains(".raw.") {
-        return Some(rendered);
-    }
-    Some(if state.env.is_test_mode() {
-        format!("http://{}.raw.localhost:4943{}", this, path)
-    } else {
-        format!("https://{}.raw.icp0.io{}", this, path)
-    })
-}
-
-/// The host part of a URL, or the whole string when it has no scheme.
-fn host_of(url: &str) -> &str {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    rest.split('/').next().unwrap_or(rest)
+    Some(raw_url(&rendered, request_host, &this.to_text(), &path))
 }
 
 /// Where a stored file is served from, or `None` if this collection does not

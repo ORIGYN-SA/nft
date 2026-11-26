@@ -46,6 +46,44 @@ pub fn file_headers(additional: Vec<(String, String)>) -> Vec<(String, String)> 
     headers
 }
 
+/// Where the certified domain sends a request for a built-in file.
+///
+/// `rendered` is the URL `finalize_upload` handed out, kept when its host is
+/// already raw. Otherwise (a `base_url` on the certified or a custom domain,
+/// or the default test URL) it would send the browser straight back, so the
+/// raw host follows the request's own: a local replica's `localhost` keeps
+/// its port, and anything else goes to the mainnet raw domain. Test mode says
+/// nothing about where a collection runs; staging is on mainnet.
+pub fn raw_url(
+    rendered: &str,
+    request_host: Option<&str>,
+    canister_id: &str,
+    path: &str,
+) -> String {
+    if host_of(rendered).contains(".raw.") {
+        return rendered.to_string();
+    }
+    let host = request_host.unwrap_or("").trim().to_ascii_lowercase();
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (name, Some(port))
+        }
+        _ => (host.as_str(), None),
+    };
+    let local = name == "localhost" || name.ends_with(".localhost") || name == "127.0.0.1";
+    match (local, port) {
+        (true, Some(port)) => format!("http://{canister_id}.raw.localhost:{port}{path}"),
+        (true, None) => format!("http://{canister_id}.raw.localhost{path}"),
+        (false, _) => format!("https://{canister_id}.raw.icp0.io{path}"),
+    }
+}
+
+/// The host part of a URL, or the whole string when it has no scheme.
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split('/').next().unwrap_or(rest)
+}
+
 /// The first and last byte a `Range` header asks for, at most [SLICE_BYTES]
 /// of them. `None` when the header cannot be honoured, and the whole file is
 /// served instead.
@@ -157,6 +195,80 @@ mod tests {
             .contains("media-src 'self' blob: data:;"));
         assert_eq!(header(&headers, "content-type"), Some("video/mp4"));
         assert_eq!(headers.last().unwrap().0, "content-type");
+    }
+
+    #[test]
+    fn a_rendered_raw_url_is_kept() {
+        assert_eq!(
+            raw_url(
+                "https://x.raw.icp0.io/a.png",
+                Some("x.icp0.io"),
+                "x",
+                "/a.png"
+            ),
+            "https://x.raw.icp0.io/a.png"
+        );
+    }
+
+    #[test]
+    fn a_mainnet_request_goes_to_the_mainnet_raw_domain() {
+        for host in [
+            Some("x.icp0.io"),
+            Some("x.ic0.app"),
+            Some("X.ICP0.IO:443"),
+            None,
+        ] {
+            assert_eq!(
+                raw_url("https://x.icp0.io/a.png", host, "x", "/a.png"),
+                "https://x.raw.icp0.io/a.png",
+                "{host:?}"
+            );
+        }
+        // A test-mode collection on mainnet renders the local default URL.
+        assert_eq!(
+            raw_url(
+                "http://x.localhost:4943/a.png",
+                Some("x.icp0.io"),
+                "x",
+                "/a.png"
+            ),
+            "https://x.raw.icp0.io/a.png"
+        );
+    }
+
+    #[test]
+    fn a_local_request_stays_on_the_local_replica() {
+        assert_eq!(
+            raw_url(
+                "http://x.localhost:4943/a.png",
+                Some("x.localhost:4943"),
+                "x",
+                "/a.png"
+            ),
+            "http://x.raw.localhost:4943/a.png"
+        );
+        assert_eq!(
+            raw_url(
+                "http://x.localhost:4943/a.png",
+                Some("localhost:8080"),
+                "x",
+                "/a.png"
+            ),
+            "http://x.raw.localhost:8080/a.png"
+        );
+        assert_eq!(
+            raw_url(
+                "http://x.localhost/a.png",
+                Some("x.localhost"),
+                "x",
+                "/a.png"
+            ),
+            "http://x.raw.localhost/a.png"
+        );
+        assert_eq!(
+            raw_url("test/a.png", Some("127.0.0.1:4943"), "x", "/a.png"),
+            "http://x.raw.localhost:4943/a.png"
+        );
     }
 
     #[test]

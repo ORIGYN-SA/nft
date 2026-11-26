@@ -297,6 +297,13 @@ fn certified_request(path: &str) -> HttpRequest {
     HttpRequest::get(path).with_certificate_version(2).build()
 }
 
+fn certified_request_to(path: &str, host: &str) -> HttpRequest {
+    HttpRequest::get(path)
+        .with_headers(vec![("host".to_string(), host.to_string())])
+        .with_certificate_version(2)
+        .build()
+}
+
 fn with_range(collection: Principal, path: &str, range: &str) -> HttpRequest {
     HttpRequest::get(path)
         .with_headers(vec![
@@ -648,13 +655,37 @@ fn test_built_in_certified_domain_redirects_to_raw_without_registering() {
         "an uncertified redirect from a query would be rejected"
     );
 
-    let update = http_update(pic, collection, &certified_request("/img/logo.png"));
-    assert_eq!(update.status_code, 307);
-    assert_eq!(
-        header(&update, "location"),
-        Some(format!("http://{}.raw.localhost:4943/img/logo.png", collection).as_str()),
-        "test mode without a base_url renders a certified-domain URL, so the raw host is used"
-    );
+    // Test mode without a base_url renders a certified-domain URL, so the raw
+    // host follows the request's: the local replica keeps its port, and a
+    // mainnet host, or none, gets the mainnet raw domain.
+    let id = collection.to_text();
+    for (host, raw) in [
+        (
+            Some(format!("{id}.localhost:4943")),
+            format!("http://{id}.raw.localhost:4943"),
+        ),
+        (
+            Some(format!("{id}.icp0.io")),
+            format!("https://{id}.raw.icp0.io"),
+        ),
+        (
+            Some(format!("{id}.ic0.app")),
+            format!("https://{id}.raw.icp0.io"),
+        ),
+        (None, format!("https://{id}.raw.icp0.io")),
+    ] {
+        let request = match &host {
+            Some(host) => certified_request_to("/img/logo.png", host),
+            None => certified_request("/img/logo.png"),
+        };
+        let update = http_update(pic, collection, &request);
+        assert_eq!(update.status_code, 307, "{host:?}");
+        assert_eq!(
+            header(&update, "location"),
+            Some(format!("{raw}/img/logo.png").as_str()),
+            "{host:?}"
+        );
+    }
 
     // Had the redirect been registered, the router would answer the raw
     // domain with a redirect to itself. It still gets the bytes, before and
