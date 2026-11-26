@@ -294,7 +294,8 @@ pub fn init_private_upload(
 }
 
 /// Opens the re-encryption of a built-in private entry. The new bytes are
-/// staged apart, and the stored ones keep serving until finalize.
+/// staged apart, and the stored ones keep serving until finalize. Starting
+/// again drops the earlier staging.
 pub fn init_private_reupload(
     token_id: &Nat,
     entry_name: &str,
@@ -326,8 +327,13 @@ pub fn init_private_reupload(
         ) {
             bookkeeping_diverged("a reupload", error);
         }
-        Ok(())
-    })
+        Ok::<(), PrivateContentError>(())
+    })?;
+
+    // A restarted reupload dropped the chunks staged before; free them now
+    // rather than leave them counted against the collection until later.
+    release_now_or_later();
+    Ok(())
 }
 
 /// Stores one chunk of a private upload or reupload at the entry's own

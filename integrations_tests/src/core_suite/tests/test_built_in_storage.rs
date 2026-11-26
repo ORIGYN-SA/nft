@@ -1036,6 +1036,185 @@ fn test_built_in_private_upload_and_reupload() {
     );
 }
 
+/// Opens a reupload of the private entry `entry_name` of `token_id` with
+/// `bytes` in 1 MiB chunks.
+fn init_reupload(
+    pic: &mut PocketIc,
+    sender: Principal,
+    collection: Principal,
+    token_id: &Nat,
+    entry_name: &str,
+    path: &str,
+    plaintext_hash: [u8; 32],
+    bytes: &[u8],
+) {
+    init_private_content_upload(
+        pic,
+        sender,
+        collection,
+        &core_nft_api::init_private_content_upload::Args {
+            token_id_opt: Some(token_id.clone()),
+            entry_name: Some(entry_name.to_string()),
+            plaintext_hash,
+            file_hash: sha256(bytes),
+            salt: vec![],
+            readers: HashMap::new(),
+            default_readers: HashMap::new(),
+            storage_canister_id: collection,
+            storage_path: path.to_string(),
+            plaintext_size: bytes.len() as u64,
+            expected_chunks: bytes.len().div_ceil(MIB),
+            chunk_size: Some(MIB as u64),
+            file_size: bytes.len() as u64,
+            encryption_mode: EncryptionMode::AES256,
+        },
+    )
+    .expect("init the reupload");
+}
+
+fn store_reupload_chunk(
+    pic: &mut PocketIc,
+    sender: Principal,
+    collection: Principal,
+    token_id: &Nat,
+    entry_name: &str,
+    path: &str,
+    plaintext_hash: [u8; 32],
+    bytes: &[u8],
+    index: usize,
+) {
+    store_private_content_chunk(
+        pic,
+        sender,
+        collection,
+        &core_nft_api::store_private_content_chunk::Args {
+            token_id_opt: Some(token_id.clone()),
+            entry_name: Some(entry_name.to_string()),
+            plaintext_hash,
+            storage_path: path.to_string(),
+            chunk_index: Nat::from(index as u64),
+            chunk_data: ByteBuf::from(bytes.chunks(MIB).nth(index).unwrap().to_vec()),
+        },
+    )
+    .expect("store a reupload chunk");
+}
+
+/// Starting a reupload again drops the chunks staged by the first attempt,
+/// and they are deleted at once rather than at the next finalize or collection.
+#[test]
+fn test_built_in_restarted_reupload_frees_the_earlier_chunks() {
+    let mut test_env: TestEnv = built_in_test_setup();
+    let TestEnv {
+        ref mut pic,
+        collection_canister_id: collection,
+        controller,
+        nft_owner2,
+        ..
+    } = test_env;
+
+    let path = "p/restart.bin";
+    let plaintext_hash = sha256(b"restarted");
+    let old = pattern(2 * MIB + MIB / 2, 21);
+    upload_private(pic, controller, collection, path, plaintext_hash, &old);
+    let token_id = mint_with_files(
+        pic,
+        controller,
+        collection,
+        controller,
+        &[],
+        &[("doc", plaintext_hash)],
+    );
+    set_readers(
+        pic,
+        controller,
+        collection,
+        &core_nft_api::set_readers::Args {
+            token_id: token_id.clone(),
+            entry_name: "doc".to_string(),
+            readers: HashMap::from([(
+                nft_owner2,
+                ReaderInfo {
+                    rights: AccessRights::Read,
+                    alias: None,
+                },
+            )]),
+        },
+    )
+    .expect("set_readers");
+
+    let abandoned: Vec<u8> = old.iter().map(|byte| byte ^ 0x33).collect();
+    init_reupload(
+        pic,
+        controller,
+        collection,
+        &token_id,
+        "doc",
+        path,
+        plaintext_hash,
+        &abandoned,
+    );
+    for index in 0..2 {
+        store_reupload_chunk(
+            pic,
+            controller,
+            collection,
+            &token_id,
+            "doc",
+            path,
+            plaintext_hash,
+            &abandoned,
+            index,
+        );
+    }
+    assert_eq!(chunk_count(pic, collection), 5);
+
+    let new: Vec<u8> = old.iter().map(|byte| byte ^ 0x5a).collect();
+    init_reupload(
+        pic,
+        controller,
+        collection,
+        &token_id,
+        "doc",
+        path,
+        plaintext_hash,
+        &new,
+    );
+    assert_eq!(
+        chunk_count(pic, collection),
+        3,
+        "the first attempt's chunks are freed when the reupload starts again"
+    );
+    assert_served(pic, collection, "/p/restart.bin", &old);
+
+    for index in 0..3 {
+        store_reupload_chunk(
+            pic,
+            controller,
+            collection,
+            &token_id,
+            "doc",
+            path,
+            plaintext_hash,
+            &new,
+            index,
+        );
+    }
+    finalize_private_content_upload(
+        pic,
+        controller,
+        collection,
+        &core_nft_api::finalize_private_content_upload::Args {
+            token_id_opt: Some(token_id.clone()),
+            entry_name: Some("doc".to_string()),
+            hash: plaintext_hash,
+            storage_path: path.to_string(),
+        },
+    )
+    .expect("finalize the reupload");
+    assert_served(pic, collection, "/p/restart.bin", &new);
+    assert_eq!(chunk_count(pic, collection), 3);
+}
+
 #[test]
 fn test_built_in_normal_collection_burn_frees_the_private_chunks() {
     let mut test_env: TestEnv = built_in_test_setup();
