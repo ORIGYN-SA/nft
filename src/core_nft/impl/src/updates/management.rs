@@ -904,6 +904,9 @@ pub async fn store_chunk(data: management::store_chunk::Args) -> management::sto
                     .public_content_system
                     .temp_file_cache
                     .remove(&data.file_path);
+                // init_upload records the path here too; left behind, it
+                // would refuse the same path with FileAlreadyExists.
+                state.internal_filestorage.remove(&data.file_path);
             });
             return Err(
                 management::store_chunk::StoreChunkError::StorageCanisterError(
@@ -983,6 +986,9 @@ pub async fn finalize_upload(data: finalize_upload::Args) -> finalize_upload::Re
                     .public_content_system
                     .temp_file_cache
                     .remove(&data.file_path);
+                // init_upload records the path here too; left behind, it
+                // would refuse the same path with FileAlreadyExists.
+                state.internal_filestorage.remove(&data.file_path);
             });
             return Err(finalize_upload::FinalizeUploadError::StorageCanisterError(
                 "Storage canister not found. Cancelling the upload.".to_string(),
