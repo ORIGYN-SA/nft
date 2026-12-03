@@ -2,9 +2,9 @@ use crate::client::pocket::execute_query;
 use crate::core_suite::setup::setup::TestEnv;
 use crate::core_suite::setup::setup_core::upgrade_core_canister;
 use crate::core_suite::setup::{
-    default_test_setup, old_test_setup, test_setup_with_storage_cycles,
+    legacy_storage_test_setup, old_test_setup, legacy_storage_test_setup_with_cycles,
 };
-use crate::utils::{tick_n_blocks, upload_file};
+use crate::utils::{tick_n_blocks, upload_bytes};
 use bity_ic_types::BuildVersion;
 use candid::Principal;
 use core_nft_api::lifecycle::Args;
@@ -12,8 +12,6 @@ use core_nft_api::post_upgrade::UpgradeArgs;
 use core_nft_common::types::sub_canister::{StorageCyclesConfig, INITIAL_CYCLES_BALANCE_TEST_MODE};
 use pocket_ic::PocketIc;
 use std::time::Duration;
-
-const FILE_PATH: &str = "./src/core_suite/assets/test.png";
 
 // Above the 0.5T test-mode default, so a storage canister holding more than the
 // default can only have been funded from the configured value.
@@ -56,14 +54,8 @@ fn spawn_storage_canister(
     controller: Principal,
     collection: Principal,
 ) -> u128 {
-    upload_file(
-        pic,
-        controller,
-        collection,
-        FILE_PATH,
-        "/storage_cycles.png",
-    )
-    .expect("upload failed");
+    upload_bytes(pic, controller, collection, &[0u8; 1024], "/storage_cycles.bin")
+        .expect("upload failed");
 
     let storage_canisters: Vec<Principal> = execute_query(
         pic,
@@ -83,7 +75,7 @@ fn spawn_storage_canister(
 
 #[test]
 fn test_storage_cycles_from_init_args() {
-    let mut test_env: TestEnv = test_setup_with_storage_cycles(Some(StorageCyclesConfig {
+    let mut test_env: TestEnv = legacy_storage_test_setup_with_cycles(Some(StorageCyclesConfig {
         initial_cycles: Some(CONFIGURED_INITIAL_CYCLES),
         ..Default::default()
     }));
@@ -104,7 +96,7 @@ fn test_storage_cycles_from_init_args() {
 
 #[test]
 fn test_storage_cycles_from_upgrade_args_are_kept() {
-    let mut test_env: TestEnv = default_test_setup();
+    let mut test_env: TestEnv = legacy_storage_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id,

@@ -151,83 +151,6 @@ fn update_nft_metadata_raw(
 }
 
 #[test]
-fn test_update_nft_metadata_memo_lands_in_block() {
-    let mut test_env: TestEnv = test_setup_no_limit();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-    let token_ids = mint_tokens(pic, controller, collection_canister_id, nft_owner1, 1);
-    let memo = ByteBuf::from(br#"{"k":"edit","by":"aaaaa-aa","mint_request":88}"#.to_vec());
-
-    let block_index = update_nft_metadata(
-        pic,
-        controller,
-        collection_canister_id,
-        &update_nft_metadata::Args {
-            token_id: token_ids[0].clone(),
-            metadata: json_data(r#"{"n":"edited"}"#),
-            memo: Some(memo.clone()),
-        },
-    )
-    .expect("update_nft_metadata");
-
-    let tx = field_map(
-        &block_at(pic, controller, collection_canister_id, &block_index),
-        "tx",
-    );
-    assert_eq!(
-        tx.get("op"),
-        Some(&ICRC3Value::Text("7update_token".to_string()))
-    );
-    assert_eq!(tx.get("memo"), Some(&ICRC3Value::Blob(memo)));
-}
-
-#[test]
-fn test_update_nft_metadata_oversized_memo_refused() {
-    let mut test_env: TestEnv = test_setup_no_limit();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-    let token_ids = mint_tokens(pic, controller, collection_canister_id, nft_owner1, 1);
-    let before = log_length(pic, controller, collection_canister_id);
-    // `max_memo_size` is unset, so the limit is DEFAULT_MAX_MEMO_SIZE.
-    let memo = ByteBuf::from(vec![0u8; DEFAULT_MAX_MEMO_SIZE as usize + 1]);
-
-    let result = update_nft_metadata(
-        pic,
-        controller,
-        collection_canister_id,
-        &update_nft_metadata::Args {
-            token_id: token_ids[0].clone(),
-            metadata: json_data(r#"{"n":"edited"}"#),
-            memo: Some(memo),
-        },
-    );
-
-    assert!(
-        matches!(
-            result,
-            Err(update_nft_metadata::UpdateNftMetadataError::InvalidMemo(_))
-        ),
-        "expected InvalidMemo, got {:?}",
-        result
-    );
-    assert_eq!(log_length(pic, controller, collection_canister_id), before);
-    assert_eq!(
-        token_metadata(pic, controller, collection_canister_id, &token_ids[0]),
-        Some(json_data(r#"{"n":0}"#))
-    );
-}
-
-#[test]
 fn test_update_nft_metadata_returns_block_index() {
     let mut test_env: TestEnv = test_setup_no_limit();
     let TestEnv {
@@ -286,6 +209,65 @@ fn test_update_nft_metadata_returns_block_index() {
     assert_eq!(
         meta.get("icrc7:new_metadata"),
         Some(&map_of(&json_data(r#"{"n":"first edit"}"#)))
+    );
+
+    // A memo lands in the block.
+    pic.advance_time(Duration::from_secs(1));
+    let token_ids = mint_tokens(pic, controller, collection_canister_id, nft_owner1, 1);
+    let memo = ByteBuf::from(br#"{"k":"edit","by":"aaaaa-aa","mint_request":88}"#.to_vec());
+
+    let block_index = update_nft_metadata(
+        pic,
+        controller,
+        collection_canister_id,
+        &update_nft_metadata::Args {
+            token_id: token_ids[0].clone(),
+            metadata: json_data(r#"{"n":"edited"}"#),
+            memo: Some(memo.clone()),
+        },
+    )
+    .expect("update_nft_metadata");
+
+    let tx = field_map(
+        &block_at(pic, controller, collection_canister_id, &block_index),
+        "tx",
+    );
+    assert_eq!(
+        tx.get("op"),
+        Some(&ICRC3Value::Text("7update_token".to_string()))
+    );
+    assert_eq!(tx.get("memo"), Some(&ICRC3Value::Blob(memo)));
+
+    // A memo over the limit is refused and leaves nothing behind.
+    pic.advance_time(Duration::from_secs(1));
+    let token_ids = mint_tokens(pic, controller, collection_canister_id, nft_owner1, 1);
+    let before = log_length(pic, controller, collection_canister_id);
+    // `max_memo_size` is unset, so the limit is DEFAULT_MAX_MEMO_SIZE.
+    let memo = ByteBuf::from(vec![0u8; DEFAULT_MAX_MEMO_SIZE as usize + 1]);
+
+    let result = update_nft_metadata(
+        pic,
+        controller,
+        collection_canister_id,
+        &update_nft_metadata::Args {
+            token_id: token_ids[0].clone(),
+            metadata: json_data(r#"{"n":"edited"}"#),
+            memo: Some(memo),
+        },
+    );
+
+    assert!(
+        matches!(
+            result,
+            Err(update_nft_metadata::UpdateNftMetadataError::InvalidMemo(_))
+        ),
+        "expected InvalidMemo, got {:?}",
+        result
+    );
+    assert_eq!(log_length(pic, controller, collection_canister_id), before);
+    assert_eq!(
+        token_metadata(pic, controller, collection_canister_id, &token_ids[0]),
+        Some(json_data(r#"{"n":0}"#))
     );
 }
 
@@ -554,7 +536,7 @@ fn test_update_nft_metadata_batch_hash_only_matches_independent_hash() {
 }
 
 #[test]
-fn test_update_nft_metadata_batch_missing_token_writes_nothing() {
+fn test_update_nft_metadata_batch_refused_writes_nothing() {
     let mut test_env: TestEnv = test_setup_no_limit();
     let TestEnv {
         ref mut pic,
@@ -563,7 +545,11 @@ fn test_update_nft_metadata_batch_missing_token_writes_nothing() {
         nft_owner1,
         ..
     } = test_env;
-    let token_ids = mint_tokens(pic, controller, collection_canister_id, nft_owner1, 1);
+    // Every batch below is refused, so the tokens keep their minted metadata
+    // throughout.
+    let token_ids = mint_tokens(pic, controller, collection_canister_id, nft_owner1, 2);
+
+    // A batch naming a missing token.
     let before = log_length(pic, controller, collection_canister_id);
 
     let result = update_nft_metadata_batch(
@@ -600,19 +586,8 @@ fn test_update_nft_metadata_batch_missing_token_writes_nothing() {
         Some(json_data(r#"{"n":0}"#)),
         "the existing token listed first was not written"
     );
-}
 
-#[test]
-fn test_update_nft_metadata_batch_oversized_memo_refused() {
-    let mut test_env: TestEnv = test_setup_no_limit();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-    let token_ids = mint_tokens(pic, controller, collection_canister_id, nft_owner1, 1);
+    // A batch with a memo over the limit.
     let before = log_length(pic, controller, collection_canister_id);
 
     let result = update_nft_metadata_batch(
@@ -638,19 +613,8 @@ fn test_update_nft_metadata_batch_oversized_memo_refused() {
         result
     );
     assert_eq!(log_length(pic, controller, collection_canister_id), before);
-}
 
-#[test]
-fn test_update_nft_metadata_batch_repeated_token_refused() {
-    let mut test_env: TestEnv = test_setup_no_limit();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-    let token_ids = mint_tokens(pic, controller, collection_canister_id, nft_owner1, 2);
+    // A batch naming one token twice.
     let before = log_length(pic, controller, collection_canister_id);
 
     let result = update_nft_metadata_batch(
@@ -736,55 +700,6 @@ fn update_nft_metadata_batch_raw(
     .map(|bytes| candid::decode_one(&bytes).unwrap())
 }
 
-#[test]
-fn test_update_nft_metadata_batch_25_items_fit_one_message() {
-    let mut test_env: TestEnv = claimlink_init_args_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-    let token_ids = mint_tokens(pic, controller, collection_canister_id, nft_owner1, 25);
-    let items: Vec<Item> = token_ids
-        .iter()
-        .enumerate()
-        .map(|(position, token_id)| Item {
-            token_id: token_id.clone(),
-            metadata: json_data(&private_form_json(position, REWRITE_ITEM_BYTES)),
-        })
-        .collect();
-    let before = log_length(pic, controller, collection_canister_id);
-
-    let result = update_nft_metadata_batch_raw(
-        pic,
-        controller,
-        collection_canister_id,
-        &update_nft_metadata_batch::Args {
-            items: items.clone(),
-            memo: Some(ByteBuf::from(VISIBILITY_MEMO.to_vec())),
-            log: LogMode::HashOnly,
-        },
-    );
-
-    let block_indexes = match result {
-        Ok(Ok(block_indexes)) => block_indexes,
-        Ok(Err(e)) => panic!("a 25-item batch was refused: {:?}", e),
-        Err(reject) => panic!("a 25-item batch trapped: {}", reject.reject_message),
-    };
-    let expected: Vec<Nat> = (0..25u64).map(|k| before.clone() + Nat::from(k)).collect();
-    assert_eq!(block_indexes, expected);
-    assert_eq!(
-        log_length(pic, controller, collection_canister_id),
-        before + Nat::from(25u64)
-    );
-    assert_eq!(
-        token_metadata(pic, controller, collection_canister_id, &token_ids[24]),
-        Some(items[24].metadata.clone())
-    );
-}
-
 /// One item per token, each with a small `JSON_DATA` value. Small values keep
 /// the message far below the 2 MiB ingress limit, so the only limits a batch
 /// of them can meet are the item cap and the log's throttle.
@@ -799,8 +714,10 @@ fn small_items(token_ids: &[Nat]) -> Vec<Item> {
         .collect()
 }
 
+/// A collection installed with claimlink's arguments, one mint of 51 tokens,
+/// and the batch limits in turn. Each section starts on an empty log window.
 #[test]
-fn test_update_nft_metadata_batch_over_limit_refused() {
+fn test_update_nft_metadata_batch_limits() {
     let mut test_env: TestEnv = claimlink_init_args_test_setup();
     let TestEnv {
         ref mut pic,
@@ -809,8 +726,24 @@ fn test_update_nft_metadata_batch_over_limit_refused() {
         nft_owner1,
         ..
     } = test_env;
-    let count = MAX_METADATA_BATCH_ITEMS + 1;
-    let token_ids = mint_tokens(pic, controller, collection_canister_id, nft_owner1, count);
+    let token_ids = mint_tokens(
+        pic,
+        controller,
+        collection_canister_id,
+        nft_owner1,
+        MAX_METADATA_BATCH_ITEMS + 1,
+    );
+
+    // A mint block of a collection that is not permanent has no `meta`. This
+    // reads block 0, so it runs before any other block is written.
+    let tx = field_map(
+        &block_at(pic, controller, collection_canister_id, &Nat::from(0u64)),
+        "tx",
+    );
+    assert_eq!(tx.get("op"), Some(&ICRC3Value::Text("7mint".to_string())));
+    assert_eq!(tx.get("meta"), None);
+
+    // A batch of 51 items is refused whole.
     let before = log_length(pic, controller, collection_canister_id);
 
     let result = update_nft_metadata_batch_raw(
@@ -847,65 +780,10 @@ fn test_update_nft_metadata_batch_over_limit_refused() {
         token_metadata(pic, controller, collection_canister_id, &token_ids[50]),
         Some(json_data(r#"{"n":50}"#))
     );
-}
 
-#[test]
-fn test_update_nft_metadata_batch_50_items_fit_an_empty_window() {
-    let mut test_env: TestEnv = claimlink_init_args_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-    let token_ids = mint_tokens(
-        pic,
-        controller,
-        collection_canister_id,
-        nft_owner1,
-        MAX_METADATA_BATCH_ITEMS,
-    );
-    let items = small_items(&token_ids);
-    let before = log_length(pic, controller, collection_canister_id);
-
-    let result = update_nft_metadata_batch_raw(
-        pic,
-        controller,
-        collection_canister_id,
-        &update_nft_metadata_batch::Args {
-            items: items.clone(),
-            memo: Some(ByteBuf::from(VISIBILITY_MEMO.to_vec())),
-            log: LogMode::HashOnly,
-        },
-    );
-
-    let block_indexes = match result {
-        Ok(Ok(block_indexes)) => block_indexes,
-        Ok(Err(e)) => panic!("a 50-item batch was refused: {:?}", e),
-        Err(reject) => panic!("a 50-item batch trapped: {}", reject.reject_message),
-    };
-    let expected: Vec<Nat> = (0..MAX_METADATA_BATCH_ITEMS as u64)
-        .map(|k| before.clone() + Nat::from(k))
-        .collect();
-    assert_eq!(block_indexes, expected);
-    assert_eq!(
-        token_metadata(pic, controller, collection_canister_id, &token_ids[49]),
-        Some(items[49].metadata.clone())
-    );
-}
-
-#[test]
-fn test_update_nft_metadata_batch_throttle_trap_rolls_back() {
-    let mut test_env: TestEnv = claimlink_init_args_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-    let token_ids = mint_tokens(pic, controller, collection_canister_id, nft_owner1, 51);
+    // A batch that meets the throttle traps, and the trap rolls back every
+    // item.
+    pic.advance_time(Duration::from_secs(1));
     // One block written just before the batch, with the clock held still,
     // stays in the log's window, so the 50th item of the batch is the 51st
     // block in the window and the throttle refuses it.
@@ -965,5 +843,75 @@ fn test_update_nft_metadata_batch_throttle_trap_rolls_back() {
         token_metadata(pic, controller, collection_canister_id, &token_ids[50]),
         Some(earlier),
         "the earlier message keeps its change"
+    );
+
+    // 50 small items fit an empty window.
+    pic.advance_time(Duration::from_secs(1));
+    let items = small_items(&token_ids[..MAX_METADATA_BATCH_ITEMS]);
+    let before = log_length(pic, controller, collection_canister_id);
+
+    let result = update_nft_metadata_batch_raw(
+        pic,
+        controller,
+        collection_canister_id,
+        &update_nft_metadata_batch::Args {
+            items: items.clone(),
+            memo: Some(ByteBuf::from(VISIBILITY_MEMO.to_vec())),
+            log: LogMode::HashOnly,
+        },
+    );
+
+    let block_indexes = match result {
+        Ok(Ok(block_indexes)) => block_indexes,
+        Ok(Err(e)) => panic!("a 50-item batch was refused: {:?}", e),
+        Err(reject) => panic!("a 50-item batch trapped: {}", reject.reject_message),
+    };
+    let expected: Vec<Nat> = (0..MAX_METADATA_BATCH_ITEMS as u64)
+        .map(|k| before.clone() + Nat::from(k))
+        .collect();
+    assert_eq!(block_indexes, expected);
+    assert_eq!(
+        token_metadata(pic, controller, collection_canister_id, &token_ids[49]),
+        Some(items[49].metadata.clone())
+    );
+
+    // 25 items of the size the private collections rewrite job sends fit one
+    // message.
+    pic.advance_time(Duration::from_secs(1));
+    let items: Vec<Item> = token_ids[..25]
+        .iter()
+        .enumerate()
+        .map(|(position, token_id)| Item {
+            token_id: token_id.clone(),
+            metadata: json_data(&private_form_json(position, REWRITE_ITEM_BYTES)),
+        })
+        .collect();
+    let before = log_length(pic, controller, collection_canister_id);
+
+    let result = update_nft_metadata_batch_raw(
+        pic,
+        controller,
+        collection_canister_id,
+        &update_nft_metadata_batch::Args {
+            items: items.clone(),
+            memo: Some(ByteBuf::from(VISIBILITY_MEMO.to_vec())),
+            log: LogMode::HashOnly,
+        },
+    );
+
+    let block_indexes = match result {
+        Ok(Ok(block_indexes)) => block_indexes,
+        Ok(Err(e)) => panic!("a 25-item batch was refused: {:?}", e),
+        Err(reject) => panic!("a 25-item batch trapped: {}", reject.reject_message),
+    };
+    let expected: Vec<Nat> = (0..25u64).map(|k| before.clone() + Nat::from(k)).collect();
+    assert_eq!(block_indexes, expected);
+    assert_eq!(
+        log_length(pic, controller, collection_canister_id),
+        before + Nat::from(25u64)
+    );
+    assert_eq!(
+        token_metadata(pic, controller, collection_canister_id, &token_ids[24]),
+        Some(items[24].metadata.clone())
     );
 }

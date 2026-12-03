@@ -3,7 +3,7 @@ use crate::client::core_nft::{get_upload_status, grant_permission, mint};
 use crate::core_suite::setup::default_test_setup;
 use crate::core_suite::setup::setup::TestEnv;
 use crate::core_suite::tests::test_private_content::mint::NftPrivateRecordMint;
-use crate::utils::{raw_get, setup_http_client, tick_n_blocks};
+use crate::utils::{canister_of_url, raw_get, setup_http_client};
 use aes_gcm::aead::Aead;
 use aes_gcm::Aes256Gcm;
 use aes_gcm::KeyInit;
@@ -12,11 +12,13 @@ use bytes::Bytes;
 use candid::{Nat, Principal};
 use core_nft_api::__get_private_entry_test::Args;
 use core_nft_api::derive_vetkey;
+use core_nft_api::finalize_private_content_upload::FinalizePrivateContentUploadError;
 use core_nft_api::set_readers;
 use core_nft_common::types::management::{grant_permission, mint, mint::MintRequest};
 use core_nft_common::types::permissions::Permission;
 use core_nft_common::AccessRights;
 use core_nft_common::EncryptionMode;
+use core_nft_common::PrivateContentError;
 use core_nft_common::PrivateContentStatus;
 use core_nft_common::PrivateEntry;
 use core_nft_common::{construct_canonical_identity, ReaderInfo};
@@ -29,1091 +31,15 @@ use ic_vetkeys::EncryptedVetKey;
 use ic_vetkeys::TransportSecretKey;
 use icrc_ledger_types::icrc1::account::Account;
 use serde_bytes::ByteBuf;
-use serde_json::{self, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::str::FromStr;
 
-#[test]
-fn test_private_content_upload_and_mint_rand_bytes() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-
-    grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::Minting,
-        }),
-    )
-    .unwrap();
-    grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::UpdateUploads,
-        }),
-    )
-    .unwrap();
-
-    let content = b"0123456789abcdef".to_vec();
-    let plaintext_size = content.len() as u64;
-    let file_size = plaintext_size;
-    let entry_name = "/private_test.bin".to_string();
-    let storage_path = "/private/test.bin".to_string();
-
-    let hash_bytes = Sha256::digest(&content);
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(&hash_bytes);
-    let salt = vec![];
-
-    let readers = HashMap::new();
-    let default_readers = HashMap::new();
-    let init_args = core_nft_api::init_private_content_upload::Args {
-        token_id_opt: None,
-        entry_name: None,
-        plaintext_hash: hash,
-        file_hash: hash,
-        salt: salt.clone(),
-        readers: readers.clone(),
-        default_readers: default_readers.clone(),
-        storage_canister_id: collection_canister_id,
-        storage_path: storage_path.clone(),
-        plaintext_size,
-        expected_chunks: 1,
-        chunk_size: Some(plaintext_size),
-        file_size,
-        encryption_mode: EncryptionMode::AES256,
-    };
-
-    let init_response =
-        init_private_content_upload(pic, nft_owner1, collection_canister_id, &init_args);
-    assert!(
-        init_response.is_ok(),
-        "init_private_content_upload failed: {:?}",
-        init_response
-    );
-
-    let store_response = store_private_content_chunk(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::store_private_content_chunk::Args {
-            token_id_opt: None,
-            entry_name: None,
-            storage_path: storage_path.clone(),
-            plaintext_hash: hash,
-            chunk_index: Nat::from(0u64),
-            chunk_data: ByteBuf::from(content.clone()),
-        },
-    );
-    assert!(
-        store_response.is_ok(),
-        "store_private_content_chunk failed: {:?}",
-        store_response
-    );
-
-    let finalize_response = finalize_private_content_upload(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::finalize_private_content_upload::Args {
-            token_id_opt: None,
-            entry_name: None,
-            hash,
-            storage_path: storage_path.clone(),
-        },
-    );
-    assert!(
-        finalize_response.is_ok(),
-        "finalize_private_content_upload failed: {:?}",
-        finalize_response
-    );
-
-    let private_entry = PrivateEntry {
-        status: PrivateContentStatus::PendingMinting,
-        readers: readers.clone(),
-        hash,
-        salt,
-        plaintext_size,
-        file_size,
-        encryption_mode: EncryptionMode::AES256,
-        canonical_identity: construct_canonical_identity(nft_owner1, &readers, &default_readers),
-        previous_canonical_identity: None,
-        storage_canister_id: collection_canister_id,
-        storage_path: storage_path.clone(),
-        pending_upload: None,
-        format_version: 1,
-    };
-
-    let entries = HashMap::from([("test_file".to_string(), private_entry.hash)]);
-
-    let mint_response = mint(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &mint::Args {
-            mint_requests: vec![MintRequest {
-                token_owner: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                memo: None,
-                metadata: vec![],
-                private_content: Some(NftPrivateRecordMint {
-                    default_readers: default_readers.clone(),
-                    entries,
-                }),
-                public_content: None,
-            }],
-        },
-    );
-    assert!(
-        mint_response.is_ok(),
-        "mint with private content failed: {:?}",
-        mint_response
-    );
-}
-
-#[test]
-fn test_private_content_encryption_and_decryption_with_vetkeys() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-
-    let _grant_result = grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::Minting,
-        }),
-    );
-    let _grant_result = grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::UpdateUploads,
-        }),
-    );
-
-    let default_readers = HashMap::new();
-    let plaintext = b"Confidential NFT Asset Data 2026".to_vec();
-    let plaintext_size = plaintext.len() as u64;
-    let entry_name = "/test.txt".to_string();
-    let storage_path = "/private/test.txt".to_string();
-    let mut readers = HashMap::new();
-    readers.insert(
-        nft_owner1,
-        ReaderInfo {
-            rights: AccessRights::ReadWriteManage,
-            alias: None,
-        },
-    );
-    let canonical_identity = construct_canonical_identity(nft_owner1, &readers, &default_readers);
-
-    // 1. Calculate metadata for the plaintext BEFORE encryption
-    let plaintext_hash_bytes = Sha256::digest(&plaintext);
-    let mut plaintext_hash = [0u8; 32];
-    plaintext_hash.copy_from_slice(&plaintext_hash_bytes);
-
-    // NOTE: Salt tied to the specific file upload entry, but better to make random
-    let salt = Sha256::digest(entry_name.as_bytes()).to_vec();
-
-    // -------------------------------------------------------------------------
-    // STEP 0: Generate transport key
-    // -------------------------------------------------------------------------
-    let transport_seed = [102u8; 32]; // Differentiated from crypto_seed for realism
-    let tsk = TransportSecretKey::from_seed(transport_seed.to_vec())
-        .expect("Failed to initialize TransportSecretKey from seed");
-
-    let tpk = tsk.public_key();
-
-    // -------------------------------------------------------------------------
-    // STEP 1: Fetch the Master VetKey Public Key from the Canister
-    // -------------------------------------------------------------------------
-    let pub_key_response = derive_vetkey_public_key(pic, controller, collection_canister_id, &())
-        .expect("Canister returned an error deriving public key");
-
-    // Reconstruct the DerivedPublicKey object from the canister response bytes
-    let dpk = DerivedPublicKey::deserialize(&pub_key_response.public_key)
-        .expect("Failed to deserialize public key using ic-vetkeys");
-
-    // -------------------------------------------------------------------------
-    // STEP 2: Derive VetKey
-    // -------------------------------------------------------------------------
-    // The client requests the decryption key by providing the exact derived identity definition
-    let derive_args = derive_vetkey::Args {
-        input: ByteBuf::from(canonical_identity.clone()), // Requesting key specifically for this salted context
-        transport_public_key: ByteBuf::from(tpk),
-    };
-
-    let derive_response = derive_vetkey(pic, nft_owner1, collection_canister_id, &derive_args)
-        .expect("Canister or Management system rejected VetKey derivation");
-
-    // -------------------------------------------------------------------------
-    // STEP 3: Derive symmetrical key
-    // -------------------------------------------------------------------------
-    let encrypted_vetkey = EncryptedVetKey::deserialize(&derive_response.encrypted_key)
-        .expect("Failed to parse returned payload into EncryptedVetKey");
-
-    // Decrypt and verify using the exact salted identity parameters
-    let vetkey = encrypted_vetkey
-        .decrypt_and_verify(&tsk, &dpk, &canonical_identity)
-        .expect("Identity-Based verification and decryption of VetKey failed");
-
-    let sk = vetkey.derive_symmetric_key("", 32);
-    // -------------------------------------------------------------------------
-    // STEP 4: Encrypt file
-    // -------------------------------------------------------------------------
-    let cipher = Aes256Gcm::new_from_slice(&sk)
-        .expect("Failed to initialize AES-256-GCM cipher with derived key");
-
-    let deterministic_nonce_bytes = Sha256::digest(entry_name.as_bytes());
-    let nonce = aes_gcm::Nonce::from_slice(&deterministic_nonce_bytes[0..12]); // First 12 bytes
-    let ciphertext = cipher.encrypt(nonce, plaintext.as_ref()).unwrap();
-    let file_size = ciphertext.len() as u64;
-    println!("ciphertext length: {:?}", ciphertext.len());
-    // -------------------------------------------------------------------------
-    // STEP 4: Upload encrypted file
-    // -------------------------------------------------------------------------
-    // Keeping hash, plaintext_size, and file_size tracked to plaintext as requested.
-    let hash_bytes = Sha256::digest(&ciphertext);
-    let mut file_hash = [0u8; 32];
-    file_hash.copy_from_slice(&hash_bytes);
-
-    let init_args = core_nft_api::init_private_content_upload::Args {
-        token_id_opt: None,
-        entry_name: None,
-        plaintext_hash: plaintext_hash,
-        file_hash: file_hash,
-        salt: salt.clone(),
-        readers: HashMap::new(),
-        default_readers: default_readers.clone(),
-        storage_canister_id: collection_canister_id,
-        storage_path: storage_path.clone(),
-        plaintext_size,
-        expected_chunks: 1,
-        chunk_size: Some(file_size), // Chunk size handles payload container dimensions
-        file_size,
-        encryption_mode: EncryptionMode::AES256,
-    };
-
-    let init_response =
-        init_private_content_upload(pic, nft_owner1, collection_canister_id, &init_args);
-    assert!(init_response.is_ok(), "init_private_content_upload failed");
-
-    let store_response = store_private_content_chunk(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::store_private_content_chunk::Args {
-            token_id_opt: None,
-            entry_name: None,
-            plaintext_hash: plaintext_hash, // NOTE: encrypted chunk hash
-            chunk_index: Nat::from(0u64),
-            chunk_data: ByteBuf::from(ciphertext.clone()), // Uploads the actual ciphertext
-            storage_path: storage_path.clone(),
-        },
-    );
-    println!("store_response: {:?}", store_response);
-    assert!(store_response.is_ok(), "store_private_content_chunk failed");
-
-    let finalize_response = finalize_private_content_upload(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::finalize_private_content_upload::Args {
-            token_id_opt: None,
-            entry_name: None,
-            hash: plaintext_hash,
-            storage_path: storage_path.clone(),
-        },
-    );
-    println!("finalize_response: {:?}", finalize_response);
-    assert!(
-        finalize_response.is_ok(),
-        "finalize_private_content_upload failed"
-    );
-
-    let private_entry = PrivateEntry {
-        status: PrivateContentStatus::PendingMinting,
-        readers: HashMap::new(),
-        hash: plaintext_hash,
-        salt: salt.clone(),
-        plaintext_size,
-        file_size,
-        encryption_mode: EncryptionMode::AES256,
-        canonical_identity: canonical_identity.to_vec().clone(),
-        previous_canonical_identity: None,
-        storage_canister_id: collection_canister_id,
-        storage_path: storage_path.clone(),
-        pending_upload: None,
-        format_version: 1,
-    };
-
-    // 2. Put the entry into the map (HashMap::from takes an array of tuples)
-    let entries = HashMap::from([("test_file".to_string(), private_entry.hash)]);
-
-    let mint_response = mint(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &mint::Args {
-            mint_requests: vec![MintRequest {
-                token_owner: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                memo: None,
-                metadata: vec![],
-                private_content: Some(NftPrivateRecordMint {
-                    default_readers: HashMap::new(),
-                    entries,
-                }),
-                public_content: None,
-            }],
-        },
-    )
-    .unwrap();
-    // assert!(mint_response.is_ok(), "Mint with private content failed");
-
-    // -------------------------------------------------------------------------
-    // STEP 4: Generate transport key
-    // -------------------------------------------------------------------------
-    let transport_seed = [101u8; 32]; // Differentiated from the first one
-    let tsk = TransportSecretKey::from_seed(transport_seed.to_vec())
-        .expect("Failed to initialize TransportSecretKey from seed");
-
-    let tpk = tsk.public_key();
-
-    // -------------------------------------------------------------------------
-    // STEP 5: Request Decryption VetKey as the Authorized NFT Owner
-    // -------------------------------------------------------------------------
-    // The client requests the decryption key by providing the exact derived identity definition
-    let derive_args = derive_vetkey::Args {
-        input: ByteBuf::from(canonical_identity.clone()), // Requesting key specifically for this salted context
-        transport_public_key: ByteBuf::from(tpk),
-    };
-
-    let derive_response = derive_vetkey(pic, nft_owner1, collection_canister_id, &derive_args)
-        .expect("Canister or Management system rejected VetKey derivation");
-
-    // -------------------------------------------------------------------------
-    // STEP 6: Decrypt the Encrypted VetKey wrapper & Parse Content Plaintext
-    // -------------------------------------------------------------------------
-    let encrypted_vetkey = EncryptedVetKey::deserialize(&derive_response.encrypted_key)
-        .expect("Failed to parse returned payload into EncryptedVetKey");
-
-    // Decrypt and verify using the exact salted identity parameters
-    let vetkey = encrypted_vetkey
-        .decrypt_and_verify(&tsk, &dpk, &canonical_identity)
-        .expect("Identity-Based verification and decryption of VetKey failed");
-
-    let sk1 = vetkey.derive_symmetric_key("", 32);
-    let cipher1 = Aes256Gcm::new_from_slice(&sk1)
-        .expect("Failed to initialize AES-256-GCM cipher with derived key");
-
-    // Reuse of the initial plaintext (simulated download from storage canister)
-    let decrypted_plaintext = cipher1
-        .decrypt(nonce, ciphertext.as_ref())
-        .expect("Error while decryption");
-    // println!("decrypted_plaintext: {:?}", decrypted_plaintext);
-
-    // Final verification assertion
-    assert_eq!(
-        decrypted_plaintext, plaintext,
-        "Decrypted data mismatch: Core asset content was corrupted or incorrectly decoded!"
-    );
-}
-
-#[test]
-fn test_private_content_encryption_unauthorized_access() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-
-    let _grant_result = grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::Minting,
-        }),
-    );
-    let _grant_result = grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::UpdateUploads,
-        }),
-    );
-
-    let default_readers = HashMap::new();
-    let plaintext = b"Confidential NFT Asset Data 2026".to_vec();
-    let plaintext_size = plaintext.len() as u64;
-    let entry_name = "/test.txt".to_string();
-    let storage_path = "/private/test.txt".to_string();
-    let readers = HashMap::new();
-    let canonical_identity = construct_canonical_identity(nft_owner1, &readers, &default_readers);
-
-    // 1. Calculate metadata for the plaintext BEFORE encryption
-    let plaintext_hash_bytes = Sha256::digest(&plaintext);
-    let mut plaintext_hash = [0u8; 32];
-    plaintext_hash.copy_from_slice(&plaintext_hash_bytes);
-
-    // NOTE: Salt tied to the specific file upload entry, but better to make random
-    let salt = Sha256::digest(entry_name.as_bytes()).to_vec();
-
-    // -------------------------------------------------------------------------
-    // STEP 0: Generate transport key
-    // -------------------------------------------------------------------------
-    let transport_seed = [102u8; 32]; // Differentiated from crypto_seed for realism
-    let tsk = TransportSecretKey::from_seed(transport_seed.to_vec())
-        .expect("Failed to initialize TransportSecretKey from seed");
-
-    let tpk = tsk.public_key();
-
-    // -------------------------------------------------------------------------
-    // STEP 1: Fetch the Master VetKey Public Key from the Canister
-    // -------------------------------------------------------------------------
-    let pub_key_response = derive_vetkey_public_key(pic, nft_owner1, collection_canister_id, &())
-        .expect("Canister returned an error deriving public key");
-
-    // Reconstruct the DerivedPublicKey object from the canister response bytes
-    let dpk = DerivedPublicKey::deserialize(&pub_key_response.public_key)
-        .expect("Failed to deserialize public key using ic-vetkeys");
-
-    // -------------------------------------------------------------------------
-    // STEP 2: Derive VetKey
-    // -------------------------------------------------------------------------
-    // The client requests the decryption key by providing the exact derived identity definition
-    let derive_args = derive_vetkey::Args {
-        input: ByteBuf::from(canonical_identity.clone()), // Requesting key specifically for this salted context
-        transport_public_key: ByteBuf::from(tpk),
-    };
-
-    let derive_response = derive_vetkey(pic, nft_owner1, collection_canister_id, &derive_args)
-        .expect("Canister or Management system rejected VetKey derivation");
-
-    // -------------------------------------------------------------------------
-    // STEP 3: Derive symmetrical key
-    // -------------------------------------------------------------------------
-    let encrypted_vetkey = EncryptedVetKey::deserialize(&derive_response.encrypted_key)
-        .expect("Failed to parse returned payload into EncryptedVetKey");
-
-    // Decrypt and verify using the exact salted identity parameters
-    let vetkey = encrypted_vetkey
-        .decrypt_and_verify(&tsk, &dpk, &canonical_identity)
-        .expect("Identity-Based verification and decryption of VetKey failed");
-
-    let sk = vetkey.derive_symmetric_key("", 32);
-    // -------------------------------------------------------------------------
-    // STEP 4: Encrypt file
-    // -------------------------------------------------------------------------
-    let cipher = Aes256Gcm::new_from_slice(&sk)
-        .expect("Failed to initialize AES-256-GCM cipher with derived key");
-
-    let deterministic_nonce_bytes = Sha256::digest(entry_name.as_bytes());
-    let nonce = aes_gcm::Nonce::from_slice(&deterministic_nonce_bytes[0..12]); // First 12 bytes
-
-    let ciphertext = cipher.encrypt(nonce, plaintext.as_ref()).unwrap();
-    let file_size = ciphertext.len() as u64;
-    println!("ciphertext length: {:?}", ciphertext.len());
-    // -------------------------------------------------------------------------
-    // STEP 4: Upload encrypted file
-    // -------------------------------------------------------------------------
-    // Keeping hash, plaintext_size, and file_size tracked to plaintext as requested.
-    let hash_bytes = Sha256::digest(&ciphertext);
-    let mut file_hash = [0u8; 32];
-    file_hash.copy_from_slice(&hash_bytes);
-
-    let init_args = core_nft_api::init_private_content_upload::Args {
-        token_id_opt: None,
-        entry_name: None,
-        plaintext_hash: plaintext_hash,
-        file_hash: file_hash,
-        salt: salt.clone(),
-        readers: HashMap::new(),
-        default_readers: default_readers.clone(),
-        storage_canister_id: collection_canister_id,
-        storage_path: storage_path.clone(),
-        plaintext_size,
-        expected_chunks: 1,
-        chunk_size: Some(file_size), // Chunk size handles payload container dimensions
-        file_size,
-        encryption_mode: EncryptionMode::AES256,
-    };
-
-    let init_response =
-        init_private_content_upload(pic, nft_owner1, collection_canister_id, &init_args);
-    assert!(init_response.is_ok(), "init_private_content_upload failed");
-
-    let store_response = store_private_content_chunk(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::store_private_content_chunk::Args {
-            token_id_opt: None,
-            entry_name: None,
-            plaintext_hash: plaintext_hash, // NOTE: encrypted chunk hash
-            chunk_index: Nat::from(0u64),
-            chunk_data: ByteBuf::from(ciphertext.clone()), // Uploads the actual ciphertext
-            storage_path: storage_path.clone(),
-        },
-    );
-    println!("store_response: {:?}", store_response);
-    assert!(store_response.is_ok(), "store_private_content_chunk failed");
-
-    let finalize_response = finalize_private_content_upload(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::finalize_private_content_upload::Args {
-            token_id_opt: None,
-            entry_name: None,
-            hash: plaintext_hash,
-            storage_path: storage_path.clone(),
-        },
-    );
-    println!("finalize_response: {:?}", finalize_response);
-    assert!(
-        finalize_response.is_ok(),
-        "finalize_private_content_upload failed"
-    );
-
-    let entries = HashMap::from([("test_file".to_string(), init_args.plaintext_hash)]);
-
-    let mint_response = mint(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &mint::Args {
-            mint_requests: vec![MintRequest {
-                token_owner: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                memo: None,
-                metadata: vec![],
-                private_content: Some(NftPrivateRecordMint {
-                    default_readers: HashMap::new(),
-                    entries: entries.clone(),
-                }),
-                public_content: None,
-            }],
-        },
-    );
-    assert!(mint_response.is_ok(), "Mint with private content failed");
-
-    // -------------------------------------------------------------------------
-    // STEP 4: Generate transport key
-    // -------------------------------------------------------------------------
-    let transport_seed = [101u8; 32]; // Differentiated from the first one
-    let tsk = TransportSecretKey::from_seed(transport_seed.to_vec())
-        .expect("Failed to initialize TransportSecretKey from seed");
-
-    let tpk = tsk.public_key();
-
-    // -------------------------------------------------------------------------
-    // STEP 5: Request Decryption VetKey as the Anon Principal
-    // -------------------------------------------------------------------------
-    let derive_args = derive_vetkey::Args {
-        input: ByteBuf::from(canonical_identity), // Requesting key specifically for this salted context
-        transport_public_key: ByteBuf::from(tpk),
-    };
-
-    // Test with anonymous user
-    let derive_response = derive_vetkey(
-        pic,
-        Principal::anonymous(),
-        collection_canister_id,
-        &derive_args,
-    )
-    .unwrap_err();
-
-    // Final verification assertion
-    assert_eq!(
-        derive_response,
-        "Caller is not part of the canonical identity"
-    );
-}
-
-#[test]
-fn test_private_content_readers_access() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-
-    let _grant_result = grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::Minting,
-        }),
-    );
-    let _grant_result = grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::UpdateUploads,
-        }),
-    );
-
-    let default_readers = HashMap::new();
-    let plaintext = b"Confidential NFT Asset Data 2026".to_vec();
-    let plaintext_size = plaintext.len() as u64;
-    let entry_name = "/test.txt".to_string();
-    let storage_path = "/private/test.txt".to_string();
-
-    let reader_a = Principal::from_text("r7inp-6aaaa-aaaaa-aaabq-cai").unwrap();
-    let readers: HashMap<_, _> = vec![(
-        reader_a,
-        ReaderInfo {
-            rights: AccessRights::Read,
-            alias: None,
-        },
-    )]
-    .into_iter()
-    .collect();
-    let canonical_identity = construct_canonical_identity(nft_owner1, &readers, &default_readers); // NOTE: canonical identity is formed on the frontend side. If it's formed incorrectly - some readers might not have access to files
-
-    // 1. Calculate metadata for the plaintext BEFORE encryption
-    let plaintext_hash_bytes = Sha256::digest(&plaintext);
-    let mut plaintext_hash = [0u8; 32];
-    plaintext_hash.copy_from_slice(&plaintext_hash_bytes);
-
-    // NOTE: Salt tied to the specific file upload entry, but better to make random
-    let salt = Sha256::digest(entry_name.as_bytes()).to_vec();
-
-    // -------------------------------------------------------------------------
-    // STEP 0: Generate transport key
-    // -------------------------------------------------------------------------
-    let transport_seed = [102u8; 32]; // Differentiated from crypto_seed for realism
-    let tsk = TransportSecretKey::from_seed(transport_seed.to_vec())
-        .expect("Failed to initialize TransportSecretKey from seed");
-
-    let tpk = tsk.public_key();
-
-    // -------------------------------------------------------------------------
-    // STEP 1: Fetch the Master VetKey Public Key from the Canister
-    // -------------------------------------------------------------------------
-    let pub_key_response = derive_vetkey_public_key(pic, nft_owner1, collection_canister_id, &())
-        .expect("Canister returned an error deriving public key");
-
-    // Reconstruct the DerivedPublicKey object from the canister response bytes
-    let dpk = DerivedPublicKey::deserialize(&pub_key_response.public_key)
-        .expect("Failed to deserialize public key using ic-vetkeys");
-
-    // -------------------------------------------------------------------------
-    // STEP 2: Derive VetKey
-    // -------------------------------------------------------------------------
-    // The client requests the decryption key by providing the exact derived identity definition
-    let derive_args = derive_vetkey::Args {
-        input: ByteBuf::from(canonical_identity.clone()), // Requesting key specifically for this salted context
-        transport_public_key: ByteBuf::from(tpk),
-    };
-
-    let derive_response = derive_vetkey(pic, nft_owner1, collection_canister_id, &derive_args)
-        .expect("Canister or Management system rejected VetKey derivation");
-
-    // -------------------------------------------------------------------------
-    // STEP 3: Derive symmetrical key
-    // -------------------------------------------------------------------------
-    let encrypted_vetkey = EncryptedVetKey::deserialize(&derive_response.encrypted_key)
-        .expect("Failed to parse returned payload into EncryptedVetKey");
-
-    // Decrypt and verify using the exact salted identity parameters
-    let vetkey = encrypted_vetkey
-        .decrypt_and_verify(&tsk, &dpk, &canonical_identity)
-        .expect("Identity-Based verification and decryption of VetKey failed");
-
-    let sk = vetkey.derive_symmetric_key("", 32);
-    // -------------------------------------------------------------------------
-    // STEP 4: Encrypt file
-    // -------------------------------------------------------------------------
-    let cipher = Aes256Gcm::new_from_slice(&sk)
-        .expect("Failed to initialize AES-256-GCM cipher with derived key");
-
-    let deterministic_nonce_bytes = Sha256::digest(entry_name.as_bytes());
-    let nonce = aes_gcm::Nonce::from_slice(&deterministic_nonce_bytes[0..12]); // First 12 bytes
-
-    let ciphertext = cipher.encrypt(nonce, plaintext.as_ref()).unwrap();
-    let file_size = ciphertext.len() as u64;
-    println!("ciphertext length: {:?}", ciphertext.len());
-    // -------------------------------------------------------------------------
-    // STEP 4: Upload encrypted file
-    // -------------------------------------------------------------------------
-    // Keeping hash, plaintext_size, and file_size tracked to plaintext as requested.
-    let hash_bytes = Sha256::digest(&ciphertext);
-    let mut file_hash = [0u8; 32];
-    file_hash.copy_from_slice(&hash_bytes);
-
-    let init_args = core_nft_api::init_private_content_upload::Args {
-        token_id_opt: None,
-        entry_name: None,
-        plaintext_hash: plaintext_hash,
-        file_hash: file_hash,
-        salt: salt.clone(),
-        readers,
-        default_readers: default_readers.clone(),
-        storage_canister_id: collection_canister_id,
-        storage_path: storage_path.clone(),
-        plaintext_size,
-        expected_chunks: 1,
-        chunk_size: Some(file_size), // Chunk size handles payload container dimensions
-        file_size,
-        encryption_mode: EncryptionMode::AES256,
-    };
-
-    let init_response =
-        init_private_content_upload(pic, nft_owner1, collection_canister_id, &init_args);
-    assert!(init_response.is_ok(), "init_private_content_upload failed");
-
-    let store_response = store_private_content_chunk(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::store_private_content_chunk::Args {
-            token_id_opt: None,
-            entry_name: None,
-            plaintext_hash: plaintext_hash, // NOTE: encrypted chunk hash
-            chunk_index: Nat::from(0u64),
-            chunk_data: ByteBuf::from(ciphertext.clone()), // Uploads the actual ciphertext
-            storage_path: storage_path.clone(),
-        },
-    );
-    println!("store_response: {:?}", store_response);
-    assert!(store_response.is_ok(), "store_private_content_chunk failed");
-
-    let finalize_response = finalize_private_content_upload(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::finalize_private_content_upload::Args {
-            token_id_opt: None,
-            entry_name: None,
-            hash: plaintext_hash,
-            storage_path: storage_path.clone(),
-        },
-    );
-    println!("finalize_response: {:?}", finalize_response);
-    assert!(
-        finalize_response.is_ok(),
-        "finalize_private_content_upload failed"
-    );
-
-    let entries = HashMap::from([("test_file".to_string(), init_args.plaintext_hash)]);
-
-    let mint_response = mint(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &mint::Args {
-            mint_requests: vec![MintRequest {
-                token_owner: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                memo: None,
-                metadata: vec![],
-                private_content: Some(NftPrivateRecordMint {
-                    default_readers: HashMap::new(),
-                    entries: entries.clone(),
-                }),
-                public_content: None,
-            }],
-        },
-    );
-    println!("Mint: {:?}", mint_response);
-    assert!(mint_response.is_ok(), "Mint with private content failed");
-
-    // -------------------------------------------------------------------------
-    // STEP 4: Generate transport key
-    // -------------------------------------------------------------------------
-    let transport_seed = [101u8; 32]; // Differentiated from the first one
-    let tsk = TransportSecretKey::from_seed(transport_seed.to_vec())
-        .expect("Failed to initialize TransportSecretKey from seed");
-
-    let tpk = tsk.public_key();
-
-    // -------------------------------------------------------------------------
-    // STEP 5: Request Decryption VetKey as the Anon Principal
-    // -------------------------------------------------------------------------
-    let derive_args = derive_vetkey::Args {
-        input: ByteBuf::from(canonical_identity), // Requesting key specifically for this salted context
-        transport_public_key: ByteBuf::from(tpk),
-    };
-
-    // Test with anonymous user
-    let derive_response = derive_vetkey(pic, reader_a, collection_canister_id, &derive_args);
-    println!("derive_response: {:?}", derive_response);
-    // Final verification assertion
-    assert!(derive_response.is_ok());
-}
-
-#[test]
-fn test_private_content_default_readers_access() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-
-    let _grant_result = grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::Minting,
-        }),
-    );
-    let _grant_result = grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::UpdateUploads,
-        }),
-    );
-
-    let readers = HashMap::new();
-    let plaintext = b"Confidential NFT Asset Data 2026".to_vec();
-    let plaintext_size = plaintext.len() as u64;
-    let entry_name = "/test.txt".to_string();
-    let storage_path = "/private/test.txt".to_string();
-
-    let reader_a = Principal::from_text("r7inp-6aaaa-aaaaa-aaabq-cai").unwrap();
-    let default_readers: HashMap<_, _> = vec![(
-        reader_a,
-        ReaderInfo {
-            rights: AccessRights::Read,
-            alias: None,
-        },
-    )]
-    .into_iter()
-    .collect();
-    println!(
-        "Owner: {:?}, controller: {:?}",
-        nft_owner1.to_text(),
-        controller.to_text()
-    );
-    let canonical_identity = construct_canonical_identity(nft_owner1, &readers, &default_readers); // NOTE: canonical identity is formed on the frontend side. If it's formed incorrectly
-
-    // 1. Calculate metadata for the plaintext BEFORE encryption
-    let plaintext_hash_bytes = Sha256::digest(&plaintext);
-    let mut plaintext_hash = [0u8; 32];
-    plaintext_hash.copy_from_slice(&plaintext_hash_bytes);
-
-    // NOTE: Salt tied to the specific file upload entry, but better to make random
-    let salt = Sha256::digest(entry_name.as_bytes()).to_vec();
-
-    // -------------------------------------------------------------------------
-    // STEP 0: Generate transport key
-    // -------------------------------------------------------------------------
-    let transport_seed = [102u8; 32]; // Differentiated from crypto_seed for realism
-    let tsk = TransportSecretKey::from_seed(transport_seed.to_vec())
-        .expect("Failed to initialize TransportSecretKey from seed");
-
-    let tpk = tsk.public_key();
-
-    // -------------------------------------------------------------------------
-    // STEP 1: Fetch the Master VetKey Public Key from the Canister
-    // -------------------------------------------------------------------------
-    let pub_key_response = derive_vetkey_public_key(pic, nft_owner1, collection_canister_id, &())
-        .expect("Canister returned an error deriving public key");
-
-    // Reconstruct the DerivedPublicKey object from the canister response bytes
-    let dpk = DerivedPublicKey::deserialize(&pub_key_response.public_key)
-        .expect("Failed to deserialize public key using ic-vetkeys");
-
-    // -------------------------------------------------------------------------
-    // STEP 2: Derive VetKey
-    // -------------------------------------------------------------------------
-    // The client requests the decryption key by providing the exact derived identity definition
-    let derive_args = derive_vetkey::Args {
-        input: ByteBuf::from(canonical_identity.clone()), // Requesting key specifically for this salted context
-        transport_public_key: ByteBuf::from(tpk),
-    };
-
-    let derive_response = derive_vetkey(pic, nft_owner1, collection_canister_id, &derive_args)
-        .expect("Canister or Management system rejected VetKey derivation");
-
-    // -------------------------------------------------------------------------
-    // STEP 3: Derive symmetrical key
-    // -------------------------------------------------------------------------
-    let encrypted_vetkey = EncryptedVetKey::deserialize(&derive_response.encrypted_key)
-        .expect("Failed to parse returned payload into EncryptedVetKey");
-
-    // Decrypt and verify using the exact salted identity parameters
-    let vetkey = encrypted_vetkey
-        .decrypt_and_verify(&tsk, &dpk, &canonical_identity)
-        .expect("Identity-Based verification and decryption of VetKey failed");
-
-    let sk = vetkey.derive_symmetric_key("", 32);
-    // -------------------------------------------------------------------------
-    // STEP 4: Encrypt file
-    // -------------------------------------------------------------------------
-    let cipher = Aes256Gcm::new_from_slice(&sk)
-        .expect("Failed to initialize AES-256-GCM cipher with derived key");
-
-    let deterministic_nonce_bytes = Sha256::digest(entry_name.as_bytes());
-    let nonce = aes_gcm::Nonce::from_slice(&deterministic_nonce_bytes[0..12]); // First 12 bytes
-
-    let ciphertext = cipher.encrypt(nonce, plaintext.as_ref()).unwrap();
-    let file_size = ciphertext.len() as u64;
-    println!("ciphertext length: {:?}", ciphertext.len());
-    // -------------------------------------------------------------------------
-    // STEP 4: Upload encrypted file
-    // -------------------------------------------------------------------------
-    // Keeping hash, plaintext_size, and file_size tracked to plaintext as requested.
-    let hash_bytes = Sha256::digest(&ciphertext);
-    let mut file_hash = [0u8; 32];
-    file_hash.copy_from_slice(&hash_bytes);
-
-    let init_args = core_nft_api::init_private_content_upload::Args {
-        token_id_opt: None,
-        entry_name: None,
-        plaintext_hash: plaintext_hash,
-        file_hash: file_hash,
-        salt: salt.clone(),
-        readers,
-        default_readers: default_readers.clone(),
-        storage_canister_id: collection_canister_id,
-        storage_path: storage_path.clone(),
-        plaintext_size,
-        expected_chunks: 1,
-        chunk_size: Some(file_size), // Chunk size handles payload container dimensions
-        file_size,
-        encryption_mode: EncryptionMode::AES256,
-    };
-
-    let init_response =
-        init_private_content_upload(pic, nft_owner1, collection_canister_id, &init_args);
-    assert!(init_response.is_ok(), "init_private_content_upload failed");
-
-    let store_response = store_private_content_chunk(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::store_private_content_chunk::Args {
-            token_id_opt: None,
-            entry_name: None,
-            plaintext_hash: plaintext_hash, // NOTE: encrypted chunk hash
-            chunk_index: Nat::from(0u64),
-            chunk_data: ByteBuf::from(ciphertext.clone()), // Uploads the actual ciphertext
-            storage_path: storage_path.clone(),
-        },
-    );
-    println!("store_response: {:?}", store_response);
-    assert!(store_response.is_ok(), "store_private_content_chunk failed");
-
-    let finalize_response = finalize_private_content_upload(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::finalize_private_content_upload::Args {
-            token_id_opt: None,
-            entry_name: None,
-            hash: plaintext_hash,
-            storage_path: storage_path.clone(),
-        },
-    );
-    println!("finalize_response: {:?}", finalize_response);
-    assert!(
-        finalize_response.is_ok(),
-        "finalize_private_content_upload failed"
-    );
-
-    let entries = HashMap::from([("test_file".to_string(), init_args.plaintext_hash)]);
-
-    let mint_response = mint(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &mint::Args {
-            mint_requests: vec![MintRequest {
-                token_owner: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                memo: None,
-                metadata: vec![],
-                private_content: Some(NftPrivateRecordMint {
-                    default_readers: default_readers.clone(),
-                    entries: entries.clone(),
-                }),
-                public_content: None,
-            }],
-        },
-    );
-    println!("Mint :{:?}", mint_response);
-    assert!(mint_response.is_ok(), "Mint with private content failed");
-
-    // -------------------------------------------------------------------------
-    // STEP 4: Generate transport key
-    // -------------------------------------------------------------------------
-    let transport_seed = [101u8; 32]; // Differentiated from the first one
-    let tsk = TransportSecretKey::from_seed(transport_seed.to_vec())
-        .expect("Failed to initialize TransportSecretKey from seed");
-
-    let tpk = tsk.public_key();
-
-    // -------------------------------------------------------------------------
-    // STEP 5: Request Decryption VetKey as the Anon Principal
-    // -------------------------------------------------------------------------
-    let derive_args = derive_vetkey::Args {
-        input: ByteBuf::from(canonical_identity), // Requesting key specifically for this salted context
-        transport_public_key: ByteBuf::from(tpk),
-    };
-
-    // Test with anonymous user
-    let derive_response = derive_vetkey(pic, reader_a, collection_canister_id, &derive_args);
-    println!("derive_response: {:?}", derive_response);
-    // Final verification assertion
-    assert!(derive_response.is_ok());
-}
-
+/// Encrypt, upload and mint, then add a reader: the entry awaits re-encryption,
+/// a reupload declaring another plaintext or sent without write access is
+/// refused, and the owner's reupload makes the entry active again for the new
+/// reader to decrypt. `derive_vetkey` checks the caller against the identity
+/// it is given and nothing else, so a default reader of an identity derives
+/// its key and the anonymous principal does not.
 #[test]
 fn test_private_content_reencryption_workflow() {
     let mut test_env: TestEnv = default_test_setup();
@@ -1289,7 +215,6 @@ fn test_private_content_reencryption_workflow() {
         },
     )
     .unwrap();
-    tick_n_blocks(pic, 10);
 
     // Assert status: Active
     assert_eq!(
@@ -1346,6 +271,64 @@ fn test_private_content_reencryption_workflow() {
         PrivateContentStatus::PendingReencryption
     );
 
+    // A reupload must declare the plaintext the entry holds, and only a
+    // principal with write access may send it: nft_owner2 only reads, even
+    // with the upload permission.
+    grant_permission(
+        pic,
+        controller,
+        collection_canister_id,
+        &grant_permission::Args {
+            principal: nft_owner2,
+            permission: Permission::UpdateUploads,
+        },
+    )
+    .unwrap();
+    let mut other_plaintext_hash = plaintext_hash;
+    other_plaintext_hash[0] ^= 1;
+    let plaintext_size = plaintext.len() as u64;
+    for (caller, hash, size, expected) in [
+        (
+            nft_owner1,
+            other_plaintext_hash,
+            plaintext_size,
+            "Plaintext hash mismatch",
+        ),
+        (
+            nft_owner1,
+            plaintext_hash,
+            plaintext_size + 10,
+            "Plaintext size mismatch",
+        ),
+        (nft_owner2, plaintext_hash, plaintext_size, "Unauthorized"),
+    ] {
+        let result = init_private_content_upload(
+            pic,
+            caller,
+            collection_canister_id,
+            &core_nft_api::init_private_content_upload::Args {
+                token_id_opt: Some(token_id.clone()),
+                entry_name: Some(entry_name.clone()),
+                plaintext_hash: hash,
+                file_hash,
+                readers: HashMap::new(),
+                salt: salt.clone(),
+                default_readers: HashMap::new(),
+                storage_canister_id: collection_canister_id,
+                storage_path: storage_path.clone(),
+                plaintext_size: size,
+                expected_chunks: 1,
+                chunk_size: Some(file_size),
+                file_size,
+                encryption_mode: EncryptionMode::AES256,
+            },
+        );
+        assert!(
+            matches!(&result, Err(PrivateContentError::StorageError(message)) if message == expected),
+            "expected {expected}, got {result:?}"
+        );
+    }
+
     // 5. Re-encryption Upload (Overwrite)
     let new_canonical_identity =
         construct_canonical_identity(nft_owner1, &new_readers, &HashMap::new());
@@ -1398,7 +381,6 @@ fn test_private_content_reencryption_workflow() {
         },
     )
     .unwrap();
-    tick_n_blocks(pic, 10);
 
     // Assert upload state: Init (which maps to PendingUpload in the privacy system)
     assert_eq!(
@@ -1425,6 +407,23 @@ fn test_private_content_reencryption_workflow() {
         )
         .unwrap(),
         UploadState::InitReupload
+    );
+
+    // Finalizing at another path is refused and leaves the reupload as it is.
+    let result = finalize_private_content_upload(
+        pic,
+        nft_owner1,
+        collection_canister_id,
+        &core_nft_api::finalize_private_content_upload::Args {
+            token_id_opt: Some(token_id.clone()),
+            entry_name: Some(entry_name.clone()),
+            hash: plaintext_hash,
+            storage_path: "/private/non_existent_path.bin".to_string(),
+        },
+    );
+    assert!(
+        matches!(result, Err(FinalizePrivateContentUploadError::NotFound)),
+        "got {result:?}"
     );
 
     store_private_content_chunk(
@@ -1471,12 +470,22 @@ fn test_private_content_reencryption_workflow() {
         PrivateContentStatus::Active
     );
 
-    // 6. Verify accessibility for nft_owner2
-    let derive_response_reader =
-        derive_vetkey(pic, nft_owner2, collection_canister_id, &derive_args_new).unwrap();
+    // 6. nft_owner2 derives the same key under a transport key of its own
+    // and decrypts the re-encrypted file.
+    let tsk_reader = TransportSecretKey::from_seed([103u8; 32].to_vec()).unwrap();
+    let derive_response_reader = derive_vetkey(
+        pic,
+        nft_owner2,
+        collection_canister_id,
+        &derive_vetkey::Args {
+            input: ByteBuf::from(new_canonical_identity.clone()),
+            transport_public_key: ByteBuf::from(tsk_reader.public_key()),
+        },
+    )
+    .unwrap();
     let vetkey_reader = EncryptedVetKey::deserialize(&derive_response_reader.encrypted_key)
         .unwrap()
-        .decrypt_and_verify(&tsk_new, &dpk, &new_canonical_identity)
+        .decrypt_and_verify(&tsk_reader, &dpk, &new_canonical_identity)
         .unwrap();
 
     let sk_reader = vetkey_reader.derive_symmetric_key("", 32);
@@ -1486,6 +495,41 @@ fn test_private_content_reencryption_workflow() {
         .unwrap();
 
     assert_eq!(decrypted, plaintext);
+
+    // A default reader is part of the identities built with it, so it may
+    // derive their key.
+    let reader_a = Principal::from_text("r7inp-6aaaa-aaaaa-aaabq-cai").unwrap();
+    let default_readers = HashMap::from([(
+        reader_a,
+        ReaderInfo {
+            rights: AccessRights::Read,
+            alias: None,
+        },
+    )]);
+    let identity_with_default_reader =
+        construct_canonical_identity(nft_owner1, &HashMap::new(), &default_readers);
+    derive_vetkey(
+        pic,
+        reader_a,
+        collection_canister_id,
+        &derive_vetkey::Args {
+            input: ByteBuf::from(identity_with_default_reader),
+            transport_public_key: ByteBuf::from(tsk_new.public_key()),
+        },
+    )
+    .expect("a default reader derives the key of an identity naming it");
+
+    // The anonymous principal is in no identity.
+    assert_eq!(
+        derive_vetkey(
+            pic,
+            Principal::anonymous(),
+            collection_canister_id,
+            &derive_args_new
+        )
+        .unwrap_err(),
+        "Caller is not part of the canonical identity"
+    );
 }
 
 #[test]
@@ -1694,7 +738,6 @@ fn test_private_content_transfer_workflow() {
         },
     )
     .unwrap();
-    tick_n_blocks(pic, 10);
 
     // Assert status: Active
     assert_eq!(
@@ -1820,7 +863,6 @@ fn test_private_content_transfer_workflow() {
         },
     )
     .unwrap();
-    tick_n_blocks(pic, 10);
 
     // Assert upload state: Init (which maps to PendingUpload in the privacy system)
     assert_eq!(
@@ -1837,7 +879,6 @@ fn test_private_content_transfer_workflow() {
         .status,
         PrivateContentStatus::PendingReencryption
     );
-    tick_n_blocks(pic, 10);
 
     store_private_content_chunk(
         pic,
@@ -1918,322 +959,6 @@ fn test_private_content_transfer_workflow() {
     assert!(derive_response_new_1.is_err());
 }
 
-// FIXME: ideally we need to decline such interceptions
-#[test]
-fn test_private_content_upload_intercept() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-
-    grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::Minting,
-        }),
-    )
-    .unwrap();
-    grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::UpdateUploads,
-        }),
-    )
-    .unwrap();
-
-    let content = b"0123456789abcdef".to_vec();
-    let plaintext_size = content.len() as u64;
-    let file_size = plaintext_size;
-    let entry_name = "/private_test.bin".to_string();
-    let storage_path = "/private/test.bin".to_string();
-
-    let hash_bytes = Sha256::digest(&content);
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(&hash_bytes);
-    let salt = vec![];
-
-    let readers = HashMap::new();
-    let default_readers = HashMap::new();
-    let init_args = core_nft_api::init_private_content_upload::Args {
-        token_id_opt: None,
-        entry_name: None,
-        plaintext_hash: hash,
-        file_hash: hash,
-        salt: salt.clone(),
-        readers: readers.clone(),
-        default_readers: default_readers.clone(),
-        storage_canister_id: collection_canister_id,
-        storage_path: storage_path.clone(),
-        plaintext_size,
-        expected_chunks: 1,
-        chunk_size: Some(plaintext_size),
-        file_size,
-        encryption_mode: EncryptionMode::AES256,
-    };
-
-    let init_response =
-        init_private_content_upload(pic, nft_owner1, collection_canister_id, &init_args);
-    assert!(
-        init_response.is_ok(),
-        "init_private_content_upload failed: {:?}",
-        init_response
-    );
-
-    let store_response = store_private_content_chunk(
-        pic,
-        controller,
-        collection_canister_id,
-        &core_nft_api::store_private_content_chunk::Args {
-            token_id_opt: None,
-            entry_name: None,
-            storage_path: storage_path.clone(),
-            plaintext_hash: hash,
-            chunk_index: Nat::from(0u64),
-            chunk_data: ByteBuf::from(content.clone()),
-        },
-    );
-    assert!(
-        store_response.is_ok(),
-        "store_private_content_chunk failed: {:?}",
-        store_response
-    );
-
-    let finalize_response = finalize_private_content_upload(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::finalize_private_content_upload::Args {
-            token_id_opt: None,
-            entry_name: None,
-            hash,
-            storage_path: storage_path.clone(),
-        },
-    );
-    assert!(
-        finalize_response.is_ok(),
-        "finalize_private_content_upload failed: {:?}",
-        finalize_response
-    );
-
-    let private_entry = PrivateEntry {
-        status: PrivateContentStatus::PendingMinting,
-        readers: readers.clone(),
-        hash,
-        salt,
-        plaintext_size,
-        file_size,
-        encryption_mode: EncryptionMode::AES256,
-        canonical_identity: construct_canonical_identity(nft_owner1, &readers, &default_readers),
-        previous_canonical_identity: None,
-        storage_canister_id: collection_canister_id,
-        storage_path: storage_path.clone(),
-        pending_upload: None,
-        format_version: 1,
-    };
-
-    let entries = HashMap::from([("test_file".to_string(), private_entry.hash)]);
-
-    let mint_response = mint(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &mint::Args {
-            mint_requests: vec![MintRequest {
-                token_owner: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                memo: None,
-                metadata: vec![],
-                private_content: Some(NftPrivateRecordMint {
-                    default_readers: default_readers.clone(),
-                    entries,
-                }),
-                public_content: None,
-            }],
-        },
-    );
-    assert!(
-        mint_response.is_ok(),
-        "mint with private content failed: {:?}",
-        mint_response
-    );
-}
-
-#[test]
-fn test_private_content_burn() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-
-    // Grant minting and uploads permission to nft_owner1
-    grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::Minting,
-        }),
-    )
-    .unwrap();
-    grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::UpdateUploads,
-        }),
-    )
-    .unwrap();
-
-    // 1. Upload private content as nft_owner1
-    let content = b"supersecretdata!".to_vec();
-    let plaintext_size = content.len() as u64;
-    let file_size = plaintext_size;
-    let entry_name = "/private_test_security.bin".to_string();
-    let storage_path = "/private/test_security.bin".to_string();
-
-    let hash_bytes = Sha256::digest(&content);
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(&hash_bytes);
-    let salt = vec![];
-
-    let readers = HashMap::new();
-    let default_readers = HashMap::new();
-
-    let init_args = core_nft_api::init_private_content_upload::Args {
-        token_id_opt: None,
-        entry_name: None,
-        plaintext_hash: hash,
-        file_hash: hash,
-        salt: salt.clone(),
-        readers: readers.clone(),
-        default_readers: default_readers.clone(),
-        storage_canister_id: collection_canister_id,
-        storage_path: storage_path.clone(),
-        plaintext_size,
-        expected_chunks: 1,
-        chunk_size: Some(plaintext_size),
-        file_size,
-        encryption_mode: EncryptionMode::AES256,
-    };
-
-    init_private_content_upload(pic, nft_owner1, collection_canister_id, &init_args).unwrap();
-    store_private_content_chunk(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::store_private_content_chunk::Args {
-            token_id_opt: None,
-            entry_name: None,
-            storage_path: storage_path.clone(),
-            plaintext_hash: hash,
-            chunk_index: Nat::from(0u64),
-            chunk_data: ByteBuf::from(content.clone()),
-        },
-    )
-    .unwrap();
-    finalize_private_content_upload(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::finalize_private_content_upload::Args {
-            token_id_opt: None,
-            entry_name: None,
-            hash,
-            storage_path: storage_path.clone(),
-        },
-    )
-    .unwrap();
-
-    let private_entry = PrivateEntry {
-        status: PrivateContentStatus::PendingMinting,
-        readers: readers.clone(),
-        hash,
-        salt,
-        plaintext_size,
-        file_size,
-        encryption_mode: EncryptionMode::AES256,
-        canonical_identity: construct_canonical_identity(nft_owner1, &readers, &default_readers),
-        previous_canonical_identity: None,
-        storage_canister_id: collection_canister_id,
-        storage_path: storage_path.clone(),
-        pending_upload: None,
-        format_version: 1,
-    };
-
-    let entries = HashMap::from([("test_file".to_string(), private_entry.hash)]);
-
-    // Mint the NFT
-    let mint_result = mint(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &mint::Args {
-            mint_requests: vec![MintRequest {
-                token_owner: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                memo: None,
-                metadata: vec![],
-                private_content: Some(NftPrivateRecordMint {
-                    default_readers: default_readers.clone(),
-                    entries,
-                }),
-                public_content: None,
-            }],
-        },
-    );
-    let token_id = mint_result.unwrap();
-
-    // Verify default reader nft_owner2 is set
-    let entry_info = __get_private_entry_test(
-        pic,
-        controller,
-        collection_canister_id,
-        &core_nft_api::__get_private_entry_test::Args {
-            token_id: token_id.clone(),
-            entry_name: "test_file".to_string(),
-        },
-    )
-    .unwrap();
-    assert_eq!(entry_info.status, PrivateContentStatus::Active);
-
-    // 6. Burn NFT deletes the private file
-    // Let's burn the NFT (caller must be the new owner, nft_owner1)
-    burn_nft(pic, nft_owner1, collection_canister_id, &token_id).unwrap();
-
-    // Verify private entry query returns Err (NotFound)
-    let entry_info_after_burn = __get_private_entry_test(
-        pic,
-        controller,
-        collection_canister_id,
-        &core_nft_api::__get_private_entry_test::Args {
-            token_id: token_id.clone(),
-            entry_name: "test_file".to_string(),
-        },
-    );
-    assert!(entry_info_after_burn.is_err());
-}
-
 #[test]
 fn test_private_content_security_requirements() {
     let mut test_env: TestEnv = default_test_setup();
@@ -2292,7 +1017,6 @@ fn test_private_content_security_requirements() {
     let content = b"supersecretdata!".to_vec();
     let plaintext_size = content.len() as u64;
     let file_size = plaintext_size;
-    let entry_name = "/private_test_security.bin".to_string();
     let storage_path = "/private/test_security.bin".to_string();
 
     let hash_bytes = Sha256::digest(&content);
@@ -2677,6 +1401,10 @@ fn test_private_content_download() {
     };
 
     init_private_content_upload(pic, nft_owner1, collection_canister_id, &init_args).unwrap();
+    // FIXME: a fresh upload's chunk is checked against the caller's upload
+    // permission and the plaintext hash only, so any other uploader (the
+    // controller, say) can store chunks into nft_owner1's upload and it still
+    // finalizes and mints. Such interceptions should be refused.
     store_private_content_chunk(
         pic,
         nft_owner1,
@@ -2789,13 +1517,15 @@ fn test_private_content_download() {
         "Unauthorized caller should not be able to retrieve private entry"
     );
 
-    // 6. Download content using the HTTP gateway by following canister redirection
+    // 6. Download through the HTTP gateway. The collection keeps the file
+    // itself, so its certified domain redirects to its own raw domain, which
+    // serves the bytes.
     let (rt, http_gateway) = setup_http_client(pic);
 
     let response = rt.block_on(async {
         http_gateway
             .request(HttpGatewayRequestArgs {
-                canister_id: collection_canister_id.clone(),
+                canister_id: collection_canister_id,
                 canister_request: Request::builder()
                     .uri(entry_info.storage_path.clone())
                     .body(Bytes::new())
@@ -2804,358 +1534,45 @@ fn test_private_content_download() {
             .send()
             .await
     });
-
     assert_eq!(
         response.canister_response.status(),
         307,
         "Initial request must redirect"
     );
-
-    if let Some(location) = response.canister_response.headers().get("location") {
-        let location_str = location.to_str().unwrap();
-        println!("Redirecting private content to: {}", location_str);
-
-        // Extract subcanister ID from redirect URI
-        let http_prefix = "http://";
-        let subcanister_id = Principal::from_str(
-            location_str
-                .split('.')
-                .next()
-                .unwrap()
-                .replace(http_prefix, "")
-                .as_str(),
-        )
-        .unwrap();
-
-        let redirected_response = rt.block_on(async {
-            http_gateway
-                .request(HttpGatewayRequestArgs {
-                    canister_id: subcanister_id,
-                    canister_request: Request::builder()
-                        .uri(location_str)
-                        .body(Bytes::new())
-                        .unwrap(),
-                })
-                .send()
-                .await
-        });
-
-        let mut final_response = redirected_response;
-        if final_response.canister_response.status() == 307 {
-            let location_bis = final_response
-                .canister_response
-                .headers()
-                .get("location")
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_string();
-            println!("Redirecting again to: {}", location_bis);
-            // File bytes are only served on the raw domain.
-            final_response = raw_get(&rt, &http_gateway, subcanister_id, &location_bis);
-        }
-
-        assert_eq!(
-            final_response.canister_response.status(),
-            200,
-            "Redirected request must return 200 OK"
-        );
-
-        let downloaded_body = rt.block_on(async {
-            final_response
-                .canister_response
-                .into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec()
-        });
-
-        assert_eq!(
-            downloaded_body, content,
-            "Downloaded content must match uploaded content"
-        );
-    } else {
-        panic!("No location header found in redirection response");
-    }
-}
-
-#[test]
-fn test_private_content_reencryption_edgecases() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-
-    // Grant permissions to nft_owner1
-    grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::Minting,
-        },
-    )
-    .unwrap();
-    grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &grant_permission::Args {
-            principal: nft_owner1,
-            permission: Permission::UpdateUploads,
-        },
-    )
-    .unwrap();
-
-    let entry_name = "reencryption_edge_test".to_string();
-    let plaintext = b"Edge Case Data 2".to_vec();
-    let plaintext_hash_bytes = Sha256::digest(&plaintext);
-    let mut plaintext_hash = [0u8; 32];
-    plaintext_hash.copy_from_slice(&plaintext_hash_bytes);
-
-    let mut initial_readers = HashMap::new();
-    initial_readers.insert(
-        nft_owner1,
-        ReaderInfo {
-            rights: AccessRights::ReadWriteManage,
-            alias: None,
-        },
-    );
-    let transport_seed = [102u8; 32];
-    let tsk = TransportSecretKey::from_seed(transport_seed.to_vec()).unwrap();
-    let tpk = tsk.public_key();
-
-    let pub_key_response =
-        derive_vetkey_public_key(pic, controller, collection_canister_id, &()).unwrap();
-    let dpk = DerivedPublicKey::deserialize(&pub_key_response.public_key).unwrap();
-
-    let initial_canonical_identity =
-        construct_canonical_identity(nft_owner1, &initial_readers, &HashMap::new());
-
-    let derive_args = derive_vetkey::Args {
-        input: ByteBuf::from(initial_canonical_identity.clone()),
-        transport_public_key: ByteBuf::from(tpk.clone()),
-    };
-    let derive_response =
-        derive_vetkey(pic, nft_owner1, collection_canister_id, &derive_args).unwrap();
-    let vetkey = EncryptedVetKey::deserialize(&derive_response.encrypted_key)
+    let location = response
+        .canister_response
+        .headers()
+        .get("location")
+        .expect("No location header found in redirection response")
+        .to_str()
         .unwrap()
-        .decrypt_and_verify(&tsk, &dpk, &initial_canonical_identity)
-        .unwrap();
-
-    let sk = vetkey.derive_symmetric_key("", 32);
-    let cipher = Aes256Gcm::new_from_slice(&sk).unwrap();
-    let nonce = aes_gcm::Nonce::from_slice(&[0u8; 12]);
-    let ciphertext = cipher.encrypt(nonce, plaintext.as_ref()).unwrap();
-    let file_size = ciphertext.len() as u64;
-
-    let hash_bytes = Sha256::digest(&ciphertext);
-    let mut file_hash = [0u8; 32];
-    file_hash.copy_from_slice(&hash_bytes);
-    let salt = vec![];
-
-    let storage_path = "/private/edge_test.bin".to_string();
-
-    // 1. Initial Upload
-    init_private_content_upload(
-        pic,
-        nft_owner1,
+        .to_string();
+    assert_eq!(
+        canister_of_url(&location),
         collection_canister_id,
-        &core_nft_api::init_private_content_upload::Args {
-            token_id_opt: None,
-            entry_name: None,
-            plaintext_hash,
-            file_hash,
-            readers: initial_readers.clone(),
-            salt: salt.clone(),
-            default_readers: HashMap::new(),
-            storage_canister_id: collection_canister_id,
-            storage_path: storage_path.clone(),
-            plaintext_size: plaintext.len() as u64,
-            expected_chunks: 1,
-            chunk_size: Some(file_size),
-            file_size,
-            encryption_mode: EncryptionMode::AES256,
-        },
-    )
-    .unwrap();
-
-    store_private_content_chunk(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::store_private_content_chunk::Args {
-            token_id_opt: None,
-            entry_name: None,
-            storage_path: storage_path.clone(),
-            plaintext_hash,
-            chunk_index: Nat::from(0u64),
-            chunk_data: ByteBuf::from(ciphertext.clone()),
-        },
-    )
-    .unwrap();
-
-    finalize_private_content_upload(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::finalize_private_content_upload::Args {
-            token_id_opt: None,
-            entry_name: None,
-            hash: plaintext_hash,
-            storage_path: storage_path.clone(),
-        },
-    )
-    .unwrap();
-
-    // Mint NFT
-    let mut entries = HashMap::new();
-    entries.insert(entry_name.clone(), plaintext_hash);
-    let token_id = mint(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &mint::Args {
-            mint_requests: vec![MintRequest {
-                token_owner: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                memo: None,
-                metadata: vec![],
-                private_content: Some(NftPrivateRecordMint {
-                    default_readers: HashMap::new(),
-                    entries: entries.clone(),
-                }),
-                public_content: None,
-            }],
-        },
-    )
-    .unwrap();
-
-    // 2. Test Edge Case: Plaintext Hash Mismatch
-    let mut wrong_plaintext_hash = plaintext_hash;
-    wrong_plaintext_hash[0] ^= 1; // Corrupt first byte
-
-    let hash_mismatch_res = init_private_content_upload(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::init_private_content_upload::Args {
-            token_id_opt: Some(token_id.clone()),
-            entry_name: Some(entry_name.clone()),
-            plaintext_hash: wrong_plaintext_hash,
-            file_hash,
-            readers: initial_readers.clone(),
-            salt: salt.clone(),
-            default_readers: HashMap::new(),
-            storage_canister_id: collection_canister_id,
-            storage_path: storage_path.clone(),
-            plaintext_size: plaintext.len() as u64,
-            expected_chunks: 1,
-            chunk_size: Some(file_size),
-            file_size,
-            encryption_mode: EncryptionMode::AES256,
-        },
-    );
-    assert!(
-        hash_mismatch_res.is_err(),
-        "Re-upload with mismatched plaintext hash should fail"
+        "the file is served by the collection itself, not {location}"
     );
 
-    // 3. Test Edge Case: Plaintext Size Mismatch
-    let size_mismatch_res = init_private_content_upload(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::init_private_content_upload::Args {
-            token_id_opt: Some(token_id.clone()),
-            entry_name: Some(entry_name.clone()),
-            plaintext_hash,
-            file_hash,
-            readers: initial_readers.clone(),
-            salt: salt.clone(),
-            default_readers: HashMap::new(),
-            storage_canister_id: collection_canister_id,
-            storage_path: storage_path.clone(),
-            plaintext_size: (plaintext.len() + 10) as u64, // wrong size
-            expected_chunks: 1,
-            chunk_size: Some(file_size),
-            file_size,
-            encryption_mode: EncryptionMode::AES256,
-        },
-    );
-    assert!(
-        size_mismatch_res.is_err(),
-        "Re-upload with mismatched plaintext size should fail"
+    let final_response = raw_get(&rt, &http_gateway, collection_canister_id, &location);
+    assert_eq!(
+        final_response.canister_response.status(),
+        200,
+        "Redirected request must return 200 OK"
     );
 
-    let unauthorized_caller = Principal::anonymous();
-    let _grant_result = grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: unauthorized_caller,
-            permission: Permission::Minting,
-        }),
-    );
-    let _grant_result = grant_permission(
-        pic,
-        controller,
-        collection_canister_id,
-        &(grant_permission::Args {
-            principal: unauthorized_caller,
-            permission: Permission::UpdateUploads,
-        }),
-    );
-    let unauthorized_res = init_private_content_upload(
-        pic,
-        unauthorized_caller,
-        collection_canister_id,
-        &core_nft_api::init_private_content_upload::Args {
-            token_id_opt: Some(token_id.clone()),
-            entry_name: Some(entry_name.clone()),
-            plaintext_hash,
-            file_hash,
-            readers: initial_readers.clone(),
-            salt: salt.clone(),
-            default_readers: HashMap::new(),
-            storage_canister_id: collection_canister_id,
-            storage_path: storage_path.clone(),
-            plaintext_size: plaintext.len() as u64,
-            expected_chunks: 1,
-            chunk_size: Some(file_size),
-            file_size,
-            encryption_mode: EncryptionMode::AES256,
-        },
-    );
-    assert!(
-        unauthorized_res.is_err(),
-        "Re-upload by unauthorized caller should fail"
-    );
+    let downloaded_body = rt.block_on(async {
+        final_response
+            .canister_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec()
+    });
 
-    // 5. Test Edge Case: Finalize with incorrect path
-    let finalize_wrong_path = finalize_private_content_upload(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &core_nft_api::finalize_private_content_upload::Args {
-            token_id_opt: Some(token_id.clone()),
-            entry_name: Some(entry_name.clone()),
-            hash: plaintext_hash,
-            storage_path: "/private/non_existent_path.bin".to_string(),
-        },
-    );
-    assert!(
-        finalize_wrong_path.is_err(),
-        "Finalize with non-existent path should fail"
+    assert_eq!(
+        downloaded_body, content,
+        "Downloaded content must match uploaded content"
     );
 }

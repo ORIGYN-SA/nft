@@ -51,13 +51,12 @@ cd icrc7
 
 2. Build the project:
 ```bash
-bash ./scripts/build_all.sh
+./scripts/build.sh
 ```
 
-3. Run integration tests:
+3. Run integration tests (see [integrations_tests/README.md](integrations_tests/README.md)):
 ```bash
-export POCKET_IC_BIN=/path/to/pocket-ic
-bash ./scripts/run_integrations_tests.sh
+./scripts/run_integration_tests.sh
 ```
 
 ## Upgrading

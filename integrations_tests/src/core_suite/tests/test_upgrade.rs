@@ -6,13 +6,16 @@ use crate::client::pocket::execute_query;
 use crate::core_suite::setup::old_test_setup;
 use crate::core_suite::setup::setup::TestEnv;
 use crate::core_suite::setup::setup_core::upgrade_core_canister;
-use crate::utils::{create_default_metadata, mint_nft, tick_n_blocks};
+use crate::utils::{create_default_metadata, mint_nft, setup_http_client, tick_n_blocks};
 use bity_ic_storage_canister_api::types::storage::UploadState;
 use bity_ic_types::BuildVersion;
+use bytes::Bytes;
 use candid::{Nat, Principal};
 use core_nft_api::lifecycle::Args;
 use core_nft_api::post_upgrade::UpgradeArgs;
-use core_nft_common::types::management::{finalize_upload, get_upload_status, init_upload, store_chunk};
+use core_nft_common::types::management::{finalize_upload, init_upload, store_chunk};
+use http::Request;
+use ic_http_gateway::HttpGatewayRequestArgs;
 use ic_cdk::println;
 use icrc_ledger_types::icrc1::account::Account;
 use pocket_ic::PocketIc;
@@ -151,6 +154,12 @@ fn expected_storage_wasm_hash() -> Vec<u8> {
 // tokens survive, legacy uploads stay visible and served, the storage
 // sub-canister fleet is actually upgraded, and a repeated upgrade of the
 // current build does not wipe any state.
+//
+// The legacy file is read back over the gateway only at the end: that hands
+// the instance to auto_progress, and every step before it runs on the tick
+// loop. Reading it after both upgrades guards the redirect replay, which
+// rebuilds the asset router from scratch on every upgrade: a regression there
+// would take every legacy file offline at once.
 #[test]
 fn test_upgrade_storage_canister() {
     let mut test_env: TestEnv = old_test_setup();
@@ -177,10 +186,7 @@ fn test_upgrade_storage_canister() {
     )
     .expect("pre-upgrade mint failed");
 
-    let file_path = Path::new("./src/core_suite/assets/test.png");
-    let mut file = File::open(file_path).expect("Failed to open file");
-    let mut buffer = Vec::new();
-    file.read_to_end(&mut buffer).expect("Failed to read file");
+    let buffer = vec![5u8; 1024];
 
     legacy_upload_file_as(pic, controller, collection_canister_id, "/test.png", &buffer);
 
@@ -203,7 +209,7 @@ fn test_upgrade_storage_canister() {
         commit_hash: "commit_hash 2".to_string(),
         vetkd_key_name: None,
         vetkd_context: None,
-        base_url: Some("test".to_string()),
+        base_url: Some("https://{canister_id}.raw.icp0.io".to_string()),
         storage_cycles: None,
     });
 
@@ -292,4 +298,63 @@ fn test_upgrade_storage_canister() {
             "upload {path} must survive a repeated upgrade, got: {status:?}"
         );
     }
+
+    // The legacy upload is still served: the collection redirects it to the
+    // storage canister holding it, not back to itself.
+    let (rt, http_gateway) = setup_http_client(pic);
+    let get = |path: &str| {
+        let uri = path.to_string();
+        rt.block_on(async {
+            http_gateway
+                .request(HttpGatewayRequestArgs {
+                    canister_id: collection_canister_id,
+                    canister_request: Request::builder()
+                        .uri(uri.as_str())
+                        .body(Bytes::new())
+                        .unwrap(),
+                })
+                .send()
+                .await
+        })
+    };
+
+    let response = get("/test.png");
+    assert_eq!(
+        response.canister_response.status(),
+        307,
+        "a legacy upload must resolve to its storage canister after an upgrade"
+    );
+
+    let location = response
+        .canister_response
+        .headers()
+        .get("location")
+        .expect("redirect must carry a location")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        location.ends_with("/test.png") && location.contains(".raw.icp0.io"),
+        "unexpected redirect target: {location}"
+    );
+    assert!(
+        !location.contains(&collection_canister_id.to_text()),
+        "must redirect to the storage canister, not back to itself: {location}"
+    );
+
+    // Resolving the miss registers the redirect, so the second request is
+    // answered by the router.
+    let again = get("/test.png");
+    assert_eq!(again.canister_response.status(), 307);
+    assert_eq!(
+        again
+            .canister_response
+            .headers()
+            .get("location")
+            .expect("redirect must carry a location")
+            .to_str()
+            .unwrap(),
+        location,
+        "the self-healed redirect must point at the same target"
+    );
 }

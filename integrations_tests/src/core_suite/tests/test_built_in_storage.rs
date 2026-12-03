@@ -18,7 +18,7 @@ use crate::client::pocket::{execute_query, execute_update};
 use crate::core_suite::setup::setup::TestEnv;
 use crate::core_suite::setup::setup_core::upgrade_core_canister;
 use crate::core_suite::setup::{
-    built_in_permanent_test_setup, built_in_test_setup, claimlink_init_args_test_setup,
+    claimlink_init_args_test_setup, legacy_claimlink_test_setup, permanent_test_setup,
 };
 use crate::core_suite::tests::test_memory_layout::{Layout, PAGE};
 use crate::utils::{raw_get, setup_http_client, storage_canister_for_path, tick_n_blocks};
@@ -474,7 +474,7 @@ fn upgrade(pic: &mut PocketIc, controller: Principal, collection: Principal) {
 
 #[test]
 fn test_built_in_public_file_is_streamed_over_several_slices_on_raw() {
-    let mut test_env: TestEnv = built_in_test_setup();
+    let mut test_env: TestEnv = claimlink_init_args_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id: collection,
@@ -525,41 +525,10 @@ fn test_built_in_public_file_is_streamed_over_several_slices_on_raw() {
     assert!(streamed == bytes, "the gateway assembled other bytes");
 }
 
-#[test]
-fn test_built_in_upload_without_a_hash_is_accepted() {
-    let mut test_env: TestEnv = built_in_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id: collection,
-        controller,
-        ..
-    } = test_env;
-
-    // The gateway declares no hash for the files it encrypts on the way.
-    let bytes = pattern(MIB + 32, 2);
-    send_file(pic, controller, collection, "p/0123abcd", &bytes, None);
-    finalize_upload(
-        pic,
-        controller,
-        collection,
-        &finalize_upload::Args {
-            file_path: "p/0123abcd".to_string(),
-        },
-    )
-    .expect("an upload without a hash finalizes on its size");
-
-    let (response, _, _) = read_raw(pic, collection, "/p/0123abcd");
-    assert_eq!(
-        header(&response, "content-type"),
-        Some("application/octet-stream")
-    );
-    assert_served(pic, collection, "/p/0123abcd", &bytes);
-}
-
 /// An empty file declares no chunks, so it is finalized straight from `Init`.
 #[test]
 fn test_built_in_empty_file_is_finalized_and_served() {
-    let mut test_env: TestEnv = built_in_test_setup();
+    let mut test_env: TestEnv = claimlink_init_args_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id: collection,
@@ -585,9 +554,14 @@ fn test_built_in_empty_file_is_finalized_and_served() {
     assert_eq!(chunk_count(pic, collection), 0);
 }
 
+/// A built-in collection serves its own files and never creates a storage
+/// canister. The certified domain redirects to the raw domain without
+/// registering the redirect; the raw domain answers uploads declared without
+/// a hash and range requests; paths a request could never reach are refused
+/// at init; and the private calls refuse another entry's storage path.
 #[test]
-fn test_built_in_range_request_is_answered_with_partial_content() {
-    let mut test_env: TestEnv = built_in_test_setup();
+fn test_built_in_collection_serves_its_own_files() {
+    let mut test_env: TestEnv = claimlink_init_args_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id: collection,
@@ -595,55 +569,13 @@ fn test_built_in_range_request_is_answered_with_partial_content() {
         ..
     } = test_env;
 
-    let bytes = pattern(3 * MIB + 100, 3);
-    let total = bytes.len();
-    upload(pic, controller, collection, "media/clip.mp4", &bytes);
-
-    // Across the boundary between the first two chunks.
-    let (start, end) = (MIB - 6, MIB + 24);
-    let response = http_query(
-        pic,
-        collection,
-        &with_range(
-            collection,
-            "/media/clip.mp4",
-            &format!("bytes={start}-{end}"),
-        ),
-    );
-    assert_eq!(response.status_code, 206);
     assert_eq!(
-        header(&response, "content-range"),
-        Some(format!("bytes {start}-{end}/{total}").as_str())
+        get_collection_settings(pic, controller, collection, &()),
+        CollectionSettings {
+            permanent: false,
+            built_in_storage: true,
+        }
     );
-    assert_eq!(header(&response, "content-length"), Some("31"));
-    assert_eq!(response.body.to_vec(), bytes[start..=end].to_vec());
-    assert!(response.streaming_strategy.is_none());
-    assert_embeddable(&response);
-
-    // An open range is cut to one slice.
-    let response = http_query(
-        pic,
-        collection,
-        &with_range(collection, "/media/clip.mp4", "bytes=1000-"),
-    );
-    assert_eq!(response.status_code, 206);
-    let last = 1000 + SLICE - 1;
-    assert_eq!(
-        header(&response, "content-range"),
-        Some(format!("bytes 1000-{last}/{total}").as_str())
-    );
-    assert_eq!(response.body.to_vec(), bytes[1000..=last].to_vec());
-}
-
-#[test]
-fn test_built_in_certified_domain_redirects_to_raw_without_registering() {
-    let mut test_env: TestEnv = built_in_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id: collection,
-        controller,
-        ..
-    } = test_env;
 
     let bytes = pattern(10_000, 4);
     upload(pic, controller, collection, "img/logo.png", &bytes);
@@ -687,6 +619,99 @@ fn test_built_in_certified_domain_redirects_to_raw_without_registering() {
         );
     }
 
+    // The gateway declares no hash for the files it encrypts on the way.
+    let unhashed = pattern(MIB + 32, 2);
+    send_file(pic, controller, collection, "p/0123abcd", &unhashed, None);
+    finalize_upload(
+        pic,
+        controller,
+        collection,
+        &finalize_upload::Args {
+            file_path: "p/0123abcd".to_string(),
+        },
+    )
+    .expect("an upload without a hash finalizes on its size");
+    let (response, _, _) = read_raw(pic, collection, "/p/0123abcd");
+    assert_eq!(
+        header(&response, "content-type"),
+        Some("application/octet-stream")
+    );
+    assert_served(pic, collection, "/p/0123abcd", &unhashed);
+
+    // A range is answered with partial content, here across the boundary
+    // between the first two chunks.
+    let clip = pattern(3 * MIB + 100, 3);
+    let total = clip.len();
+    upload(pic, controller, collection, "media/clip.mp4", &clip);
+    let (start, end) = (MIB - 6, MIB + 24);
+    let response = http_query(
+        pic,
+        collection,
+        &with_range(
+            collection,
+            "/media/clip.mp4",
+            &format!("bytes={start}-{end}"),
+        ),
+    );
+    assert_eq!(response.status_code, 206);
+    assert_eq!(
+        header(&response, "content-range"),
+        Some(format!("bytes {start}-{end}/{total}").as_str())
+    );
+    assert_eq!(header(&response, "content-length"), Some("31"));
+    assert_eq!(response.body.to_vec(), clip[start..=end].to_vec());
+    assert!(response.streaming_strategy.is_none());
+    assert_embeddable(&response);
+
+    // An open range is cut to one slice.
+    let response = http_query(
+        pic,
+        collection,
+        &with_range(collection, "/media/clip.mp4", "bytes=1000-"),
+    );
+    assert_eq!(response.status_code, 206);
+    let last = 1000 + SLICE - 1;
+    assert_eq!(
+        header(&response, "content-range"),
+        Some(format!("bytes 1000-{last}/{total}").as_str())
+    );
+    assert_eq!(response.body.to_vec(), clip[1000..=last].to_vec());
+
+    // A browser removes dot segments and turns backslashes into slashes, and
+    // the request path is percent-decoded once, so a file stored under such a
+    // key could never be reached. It is refused at init instead.
+    for path in [
+        "a/./b.png",
+        "a/../b.png",
+        "a\\b.png",
+        "x%41.png",
+        "metrics",
+        "a?b.png",
+    ] {
+        let result = init_upload(
+            pic,
+            controller,
+            collection,
+            &init_upload::Args {
+                file_path: path.to_string(),
+                file_hash: None,
+                file_size: 10,
+                chunk_size: None,
+            },
+        );
+        assert!(
+            matches!(&result, Err(InitUploadError::StorageCanisterError(message)) if message == "InvalidFilePath"),
+            "{path:?}: expected InvalidFilePath, got {result:?}"
+        );
+        assert!(matches!(
+            upload_status(pic, controller, collection, path),
+            Err(GetUploadStatusError::UploadNotFound)
+        ));
+    }
+
+    let private =
+        assert_private_calls_refuse_another_entrys_path(pic, controller, collection, "built-in");
+
     // Had the redirect been registered, the router would answer the raw
     // domain with a redirect to itself. It still gets the bytes, before and
     // after an upgrade rebuilds the router from media_redirections.
@@ -701,11 +726,20 @@ fn test_built_in_certified_domain_redirects_to_raw_without_registering() {
         http_update(pic, collection, &certified_request("/img/logo.png")).status_code,
         307
     );
+
+    // Every file, public and private, stayed in the collection.
+    for (path, bytes) in private {
+        assert_served(pic, collection, &format!("/{path}"), &bytes);
+    }
+    assert_eq!(
+        storage_canisters(pic, controller, collection),
+        Vec::<Principal>::new()
+    );
 }
 
 #[test]
 fn test_built_in_hash_mismatch_is_refused_and_cancel_frees_the_chunks() {
-    let mut test_env: TestEnv = built_in_test_setup();
+    let mut test_env: TestEnv = claimlink_init_args_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id: collection,
@@ -772,7 +806,7 @@ fn test_built_in_hash_mismatch_is_refused_and_cancel_frees_the_chunks() {
 
 #[test]
 fn test_built_in_public_file_cannot_be_replaced() {
-    let mut test_env: TestEnv = built_in_test_setup();
+    let mut test_env: TestEnv = claimlink_init_args_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id: collection,
@@ -864,90 +898,9 @@ fn test_built_in_public_file_cannot_be_replaced() {
     assert_eq!(chunk_count(pic, collection), 2);
 }
 
-/// A browser removes dot segments and turns backslashes into slashes, and
-/// the request path is percent-decoded once, so a file stored under such a
-/// key could never be reached. It is refused at init instead.
-#[test]
-fn test_built_in_refuses_paths_a_request_cannot_reach() {
-    let mut test_env: TestEnv = built_in_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id: collection,
-        controller,
-        ..
-    } = test_env;
-
-    for path in [
-        "a/./b.png",
-        "a/../b.png",
-        "a\\b.png",
-        "x%41.png",
-        "metrics",
-        "a?b.png",
-    ] {
-        let result = init_upload(
-            pic,
-            controller,
-            collection,
-            &init_upload::Args {
-                file_path: path.to_string(),
-                file_hash: None,
-                file_size: 10,
-                chunk_size: None,
-            },
-        );
-        assert!(
-            matches!(&result, Err(InitUploadError::StorageCanisterError(message)) if message == "InvalidFilePath"),
-            "{path:?}: expected InvalidFilePath, got {result:?}"
-        );
-        assert!(matches!(
-            upload_status(pic, controller, collection, path),
-            Err(GetUploadStatusError::UploadNotFound)
-        ));
-    }
-}
-
-#[test]
-fn test_built_in_collection_never_creates_a_storage_canister() {
-    let mut test_env: TestEnv = built_in_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id: collection,
-        controller,
-        ..
-    } = test_env;
-
-    assert_eq!(
-        get_collection_settings(pic, controller, collection, &()),
-        CollectionSettings {
-            permanent: false,
-            built_in_storage: true,
-        }
-    );
-
-    let public = pattern(MIB / 2, 8);
-    upload(pic, controller, collection, "a.png", &public);
-    let private = pattern(4096, 9);
-    upload_private(
-        pic,
-        controller,
-        collection,
-        "p/a.bin",
-        sha256(b"a"),
-        &private,
-    );
-
-    assert_eq!(
-        storage_canisters(pic, controller, collection),
-        Vec::<Principal>::new()
-    );
-    assert_served(pic, collection, "/a.png", &public);
-    assert_served(pic, collection, "/p/a.bin", &private);
-}
-
 #[test]
 fn test_built_in_private_upload_and_reupload() {
-    let mut test_env: TestEnv = built_in_test_setup();
+    let mut test_env: TestEnv = claimlink_init_args_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id: collection,
@@ -1146,7 +1099,7 @@ fn store_reupload_chunk(
 /// and they are deleted at once rather than at the next finalize or collection.
 #[test]
 fn test_built_in_restarted_reupload_frees_the_earlier_chunks() {
-    let mut test_env: TestEnv = built_in_test_setup();
+    let mut test_env: TestEnv = claimlink_init_args_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id: collection,
@@ -1260,7 +1213,7 @@ fn test_built_in_restarted_reupload_frees_the_earlier_chunks() {
 
 #[test]
 fn test_built_in_normal_collection_burn_frees_the_private_chunks() {
-    let mut test_env: TestEnv = built_in_test_setup();
+    let mut test_env: TestEnv = claimlink_init_args_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id: collection,
@@ -1310,7 +1263,7 @@ fn test_built_in_normal_collection_burn_frees_the_private_chunks() {
 
 #[test]
 fn test_built_in_permanent_collection_keeps_its_files_and_refuses_burn() {
-    let mut test_env: TestEnv = built_in_permanent_test_setup();
+    let mut test_env: TestEnv = permanent_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id: collection,
@@ -1362,7 +1315,7 @@ fn test_built_in_permanent_collection_keeps_its_files_and_refuses_burn() {
 
 #[test]
 fn test_built_in_abandoned_upload_is_collected() {
-    let mut test_env: TestEnv = built_in_test_setup();
+    let mut test_env: TestEnv = claimlink_init_args_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id: collection,
@@ -1410,67 +1363,59 @@ fn test_built_in_abandoned_upload_is_collected() {
 
 /// A private chunk, finalize or cancel names the storage path it acts on. It
 /// must be the entry's own, on storage canisters as in the built-in store, or
-/// one entry's calls would reach another upload.
-#[test]
-fn test_private_calls_refuse_another_entrys_storage_path() {
-    let setups: [(&str, fn() -> TestEnv); 2] = [
-        ("storage canister", claimlink_init_args_test_setup),
-        ("built-in", built_in_test_setup),
-    ];
-    for (kind, setup) in setups {
-        let mut test_env = setup();
-        let TestEnv {
-            ref mut pic,
-            collection_canister_id: collection,
-            controller,
-            ..
-        } = test_env;
+/// one entry's calls would reach another upload. Leaves both uploads
+/// finalized and returns their paths and bytes.
+fn assert_private_calls_refuse_another_entrys_path(
+    pic: &mut PocketIc,
+    controller: Principal,
+    collection: Principal,
+    kind: &str,
+) -> [(&'static str, Vec<u8>); 2] {
+    let (hash_a, hash_b) = (sha256(b"a"), sha256(b"b"));
+    let (bytes_a, bytes_b) = (pattern(64, 19), pattern(64, 20));
+    init_private(pic, controller, collection, "p/a.bin", hash_a, &bytes_a);
+    init_private(pic, controller, collection, "p/b.bin", hash_b, &bytes_b);
 
-        let (hash_a, hash_b) = (sha256(b"a"), sha256(b"b"));
-        let (bytes_a, bytes_b) = (pattern(64, 19), pattern(64, 20));
-        init_private(pic, controller, collection, "p/a.bin", hash_a, &bytes_a);
-        init_private(pic, controller, collection, "p/b.bin", hash_b, &bytes_b);
+    let stored = store_private(pic, controller, collection, "p/b.bin", hash_a, &bytes_a);
+    assert!(
+        matches!(stored, Err(StorePrivateContentChunkError::NotFound)),
+        "{kind}: a chunk for a was written to b's path: {stored:?}"
+    );
+    let finalized = finalize_private(pic, controller, collection, "p/b.bin", hash_a);
+    assert!(
+        matches!(finalized, Err(FinalizePrivateContentUploadError::NotFound)),
+        "{kind}: a was finalized at b's path: {finalized:?}"
+    );
+    let cancelled = cancel_private_content_upload(
+        pic,
+        controller,
+        collection,
+        &core_nft_api::cancel_private_content_upload::Args {
+            entry_hash: hash_a,
+            storage_path: "p/b.bin".to_string(),
+        },
+    );
+    assert!(
+        matches!(
+            cancelled,
+            Err(CancelPrivateContentUploadError::InvalidFilePath)
+        ),
+        "{kind}: a was cancelled at b's path: {cancelled:?}"
+    );
 
-        let stored = store_private(pic, controller, collection, "p/b.bin", hash_a, &bytes_a);
-        assert!(
-            matches!(stored, Err(StorePrivateContentChunkError::NotFound)),
-            "{kind}: a chunk for a was written to b's path: {stored:?}"
-        );
-        let finalized = finalize_private(pic, controller, collection, "p/b.bin", hash_a);
-        assert!(
-            matches!(finalized, Err(FinalizePrivateContentUploadError::NotFound)),
-            "{kind}: a was finalized at b's path: {finalized:?}"
-        );
-        let cancelled = cancel_private_content_upload(
-            pic,
-            controller,
-            collection,
-            &core_nft_api::cancel_private_content_upload::Args {
-                entry_hash: hash_a,
-                storage_path: "p/b.bin".to_string(),
-            },
-        );
-        assert!(
-            matches!(
-                cancelled,
-                Err(CancelPrivateContentUploadError::InvalidFilePath)
-            ),
-            "{kind}: a was cancelled at b's path: {cancelled:?}"
-        );
-
-        // Both uploads are intact and finish at their own paths.
-        for (path, hash, bytes) in [("p/a.bin", hash_a, &bytes_a), ("p/b.bin", hash_b, &bytes_b)] {
-            store_private(pic, controller, collection, path, hash, bytes)
-                .unwrap_or_else(|e| panic!("{kind}: {path}: {e:?}"));
-            finalize_private(pic, controller, collection, path, hash)
-                .unwrap_or_else(|e| panic!("{kind}: {path}: {e:?}"));
-        }
+    // Both uploads are intact and finish at their own paths.
+    for (path, hash, bytes) in [("p/a.bin", hash_a, &bytes_a), ("p/b.bin", hash_b, &bytes_b)] {
+        store_private(pic, controller, collection, path, hash, bytes)
+            .unwrap_or_else(|e| panic!("{kind}: {path}: {e:?}"));
+        finalize_private(pic, controller, collection, path, hash)
+            .unwrap_or_else(|e| panic!("{kind}: {path}: {e:?}"));
     }
+    [("p/a.bin", bytes_a), ("p/b.bin", bytes_b)]
 }
 
 #[test]
 fn test_normal_collection_still_uses_storage_canisters() {
-    let mut test_env: TestEnv = claimlink_init_args_test_setup();
+    let mut test_env: TestEnv = legacy_claimlink_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id: collection,
@@ -1498,6 +1443,13 @@ fn test_normal_collection_still_uses_storage_canisters() {
     let holder = storage_canister_for_path(pic, controller, collection, "/docs/a.pdf");
     assert_eq!(holder, canisters[0]);
     assert_ne!(holder, collection);
+
+    assert_private_calls_refuse_another_entrys_path(
+        pic,
+        controller,
+        collection,
+        "storage canister",
+    );
 
     let layout = Layout::read(pic, collection);
     assert!(
@@ -1547,8 +1499,8 @@ fn mint_large(
                 },
             )
             .expect("mint");
+            // More than 50 blocks within the 100 ms drift are throttled.
             pic.advance_time(Duration::from_secs(1));
-            pic.tick();
             token_id
         })
         .collect()
@@ -1597,7 +1549,7 @@ fn snapshot(
 
 #[test]
 fn test_built_in_files_block_log_and_metadata_grow_apart_across_upgrades() {
-    let mut test_env: TestEnv = built_in_test_setup();
+    let mut test_env: TestEnv = claimlink_init_args_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id: collection,
@@ -1626,7 +1578,6 @@ fn test_built_in_files_block_log_and_metadata_grow_apart_across_upgrades() {
         )
         .expect("edit");
         pic.advance_time(Duration::from_secs(1));
-        pic.tick();
     }
 
     let layout = Layout::read(pic, collection);

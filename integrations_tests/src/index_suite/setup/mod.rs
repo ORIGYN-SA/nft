@@ -63,7 +63,7 @@ pub fn default_test_setup() -> TestEnv {
         vetkd_context: "vetkd_context".to_string(),
         storage_cycles: None,
         permanent: None,
-        built_in_storage: None,
+        built_in_storage: Some(true),
     };
 
     test_env.build(init_args_index, init_args_collection)
@@ -122,7 +122,7 @@ pub fn test_setup_atomic_batch_transfers() -> TestEnv {
         vetkd_context: "vetkd_context".to_string(),
         storage_cycles: None,
         permanent: None,
-        built_in_storage: None,
+        built_in_storage: Some(true),
     };
 
     test_env.build(init_args_index, init_args_collection)
@@ -181,7 +181,7 @@ pub fn test_setup_no_limit() -> TestEnv {
         vetkd_context: "vetkd_context".to_string(),
         storage_cycles: None,
         permanent: None,
-        built_in_storage: None,
+        built_in_storage: Some(true),
     };
 
     test_env.build(init_args_index, init_args_collection)
