@@ -1,11 +1,11 @@
 use crate::core_suite::setup::setup_core::setup_core_canister;
 use crate::core_suite::setup::setup_core::setup_old_core_canister;
-use crate::utils::{pin_clock_to_wall_time, random_principal};
+use crate::utils::{new_pocket_ic, random_principal};
 use bity_ic_types::{CanisterId, Milliseconds};
 use candid::{CandidType, Deserialize, Principal};
 use core_nft_api::init::InitArgs;
 use core_nft_api::lifecycle::Args;
-use pocket_ic::{common::rest::BlobCompression, PocketIc, PocketIcBuilder};
+use pocket_ic::PocketIc;
 use std::time::Duration;
 
 pub const SECOND_IN_MS: Milliseconds = 1000;
@@ -41,7 +41,6 @@ pub struct TestEnvBuilder {
     nft_owner1: Principal,
     nft_owner2: Principal,
     collection_id: CanisterId,
-    registry_id: CanisterId,
 }
 
 impl Default for TestEnvBuilder {
@@ -51,7 +50,6 @@ impl Default for TestEnvBuilder {
             nft_owner1: random_principal(),
             nft_owner2: random_principal(),
             collection_id: Principal::from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-            registry_id: Principal::from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
         }
     }
 }
@@ -69,25 +67,9 @@ impl TestEnvBuilder {
     pub fn build(&mut self, init_args: InitArgs) -> TestEnv {
         println!("Start building TestEnv");
 
-        let mut pic = PocketIcBuilder::new()
-            .with_application_subnet()
-            .with_application_subnet()
-            .with_sns_subnet()
-            .with_fiduciary_subnet()
-            .with_nns_subnet()
-            .with_system_subnet()
-            .build();
-
-        pin_clock_to_wall_time(&pic);
+        let mut pic = new_pocket_ic();
 
         self.collection_id = pic.create_canister_with_settings(Some(self.controller.clone()), None);
-        self.registry_id = pic
-            .create_canister_with_id(
-                Some(self.controller.clone()),
-                None,
-                Principal::from_text("rwlgt-iiaaa-aaaaa-aaaaa-cai").unwrap(),
-            )
-            .unwrap();
 
         pic.tick();
         pic.advance_time(Duration::from_millis(MINUTE_IN_MS * 10));
@@ -96,13 +78,8 @@ impl TestEnvBuilder {
 
         let nft_init_args = Args::Init(init_args);
 
-        let collection_canister_id = setup_core_canister(
-            &mut pic,
-            self.collection_id,
-            self.registry_id,
-            nft_init_args,
-            self.controller,
-        );
+        let collection_canister_id =
+            setup_core_canister(&mut pic, self.collection_id, nft_init_args, self.controller);
 
         pic.tick();
         pic.advance_time(Duration::from_millis(MINUTE_IN_MS * 30));
@@ -124,25 +101,9 @@ impl TestEnvBuilder {
     pub fn build_old(&mut self, init_args: InitArgs) -> TestEnv {
         println!("Start building TestEnv");
 
-        let mut pic = PocketIcBuilder::new()
-            .with_application_subnet()
-            .with_application_subnet()
-            .with_sns_subnet()
-            .with_fiduciary_subnet()
-            .with_nns_subnet()
-            .with_system_subnet()
-            .build();
-
-        pin_clock_to_wall_time(&pic);
+        let mut pic = new_pocket_ic();
 
         self.collection_id = pic.create_canister_with_settings(Some(self.controller.clone()), None);
-        self.registry_id = pic
-            .create_canister_with_id(
-                Some(self.controller.clone()),
-                None,
-                Principal::from_text("rwlgt-iiaaa-aaaaa-aaaaa-cai").unwrap(),
-            )
-            .unwrap();
 
         pic.tick();
         pic.advance_time(Duration::from_millis(MINUTE_IN_MS * 10));

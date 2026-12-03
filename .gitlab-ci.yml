@@ -42,17 +42,19 @@ build:
       when: never
     - if: $CI_COMMIT_REF_NAME == "master"
   script:
-    - wget -q -O pocket-ic.gz https://github.com/dfinity/pocketic/releases/download/9.0.1/pocket-ic-x86_64-linux.gz
-    - gzip -d pocket-ic.gz
-    - chmod +x ./pocket-ic
-    - mv ./pocket-ic ./integrations_tests/pocket-ic
     - bash ./scripts/build.sh
+    # The inttest core_nft build the integration tests load. It shares the
+    # release build's warm target dir, so it only recompiles the core_nft crates,
+    # and the test job no longer compiles any wasm.
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        bash ./scripts/build.sh --inttest
+      fi
   artifacts:
     paths:
       - src/core_nft/wasm/
       - src/index_icrc7/wasm/
-      - integrations_tests/pocket-ic
-    expire_in: 1 day
+    expire_in: 1 week
 
 rust lint:
   stage: lint

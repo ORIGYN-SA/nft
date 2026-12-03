@@ -175,6 +175,9 @@ pub mod get_collection_settings {
         /// Tokens can't be burned, and every edit logs the full previous and
         /// new metadata.
         pub permanent: bool,
+        /// Uploaded files live in the collection's own stable memory, not in
+        /// storage sub-canisters.
+        pub built_in_storage: bool,
     }
     pub type Response = CollectionSettings;
 }

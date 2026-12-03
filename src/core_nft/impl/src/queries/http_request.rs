@@ -1,4 +1,8 @@
 use bity_ic_canister_logger::LogEntry;
+use bity_ic_storage_canister_api::queries::http_request::{
+    CallbackFunc, HttpStreamingResponse, StreamingCallbackHttpResponse, StreamingCallbackToken,
+    StreamingStrategy,
+};
 use bity_ic_storage_canister_api::types::storage::UploadState;
 use candid::Principal;
 use core_nft_common::types::http::{
@@ -12,46 +16,178 @@ use ic_http_certification::{
     HttpCertificationTreeEntry, HttpRequest, HttpResponse, HttpUpdateRequest, HttpUpdateResponse,
     StatusCode, CERTIFICATE_EXPRESSION_HEADER_NAME,
 };
+use serde_bytes::ByteBuf;
 
+use crate::built_in_storage::serving::{
+    content_type_for_path, file_headers, parse_range, raw_url, IMMUTABLE_CACHE_CONTROL,
+    REVALIDATE_CACHE_CONTROL, SLICE_BYTES,
+};
+use crate::built_in_storage::{with_chunks, FileKind};
 use crate::state::{mutate_state, read_state, RuntimeState};
 use crate::utils::{normalize_media_path, render_media_url_from_state};
 
+/// Returns the streaming response type for every path: the certification
+/// crate's response has no `streaming_strategy`, and built-in files larger
+/// than one message need it.
 #[query(hidden = true)]
-fn http_request(req: HttpRequest) -> HttpResponse<'static> {
+fn http_request(req: HttpRequest<'static>) -> HttpStreamingResponse {
     let path = req.get_path().expect("Failed to parse request path");
 
     match path.as_str() {
-        "/logs" => serve_logs(bity_ic_canister_logger::export_logs()),
-        "/traces" => serve_logs(bity_ic_canister_logger::export_traces()),
-        "/metrics" => serve_metrics(),
+        "/logs" => serve_logs(bity_ic_canister_logger::export_logs()).into(),
+        "/traces" => serve_logs(bity_ic_canister_logger::export_traces()).into(),
+        "/metrics" => serve_metrics().into(),
         _ => serve_media(&req, &path),
     }
 }
 
 /// Answers a request for a stored file.
 ///
-/// This canister holds no file bytes: they live in its storage sub-canisters,
-/// and a request is answered with a redirect to the one holding the file.
-/// Normally that redirect is already certified in the asset router, registered
-/// by `finalize_upload`. When it is not, the canister still knows where the
-/// file is from its own bookkeeping, so the path is resolved rather than failed.
-fn serve_media(req: &HttpRequest, path: &str) -> HttpResponse<'static> {
-    if let Some(response) = serve_asset(req) {
-        return response;
+/// A file in the built-in store is looked up first and never goes through the
+/// asset router: on the raw domain its bytes are served from stable memory,
+/// and on the certified domain the update call redirects to the raw domain.
+///
+/// Any other file lives in a storage sub-canister, and a request is answered
+/// with a redirect to the one holding it. Normally that redirect is already
+/// certified in the asset router, registered by `finalize_upload`. When it is
+/// not, the canister still knows where the file is from its own bookkeeping,
+/// so the path is resolved rather than failed.
+fn serve_media(req: &HttpRequest, path: &str) -> HttpStreamingResponse {
+    let raw = is_raw_request(req);
+
+    if read_state(|state| state.data.built_in_store.holds(path)) {
+        return if raw {
+            serve_built_in_file(req, path)
+        } else {
+            // An uncertified redirect from a query is rejected on the
+            // certified domain; the update call's answer is trusted.
+            upgrade_to_update_call()
+        };
     }
 
-    if is_raw_request(req) {
+    if let Some(response) = serve_asset(req) {
+        return response.into();
+    }
+
+    if raw {
         // Nothing is certification-verified on the raw domain, so a redirect
         // built here is served as-is.
         match read_state(|state| resolve_media_url(state, path)) {
-            Some(url) => redirect_to(url),
-            None => not_found(),
+            Some(url) => redirect_to(url).into(),
+            None => not_found().into(),
         }
     } else {
         // On the certified domain an uncertified response is rejected by the
         // boundary node, and that includes a 404. Hand the request to the
         // update call, whose response goes through consensus and is trusted.
-        HttpResponse::builder().with_upgrade(true).build()
+        upgrade_to_update_call()
+    }
+}
+
+fn upgrade_to_update_call() -> HttpStreamingResponse {
+    HttpResponse::builder().with_upgrade(true).build().into()
+}
+
+/// Serves a built-in file from stable memory, the way a storage canister
+/// serves its files: one slice per response, the streaming callback for the
+/// rest, and a single `Range` per request.
+///
+/// No `content-length` on a full response: the HTTP gateway assembles a
+/// streamed body from the callbacks and works the length out itself.
+fn serve_built_in_file(req: &HttpRequest, path: &str) -> HttpStreamingResponse {
+    let Some((total, kind)) = read_state(|state| state.data.built_in_store.file_info(path)) else {
+        return not_found().into();
+    };
+    let content_type = content_type_for_path(path);
+    let cache_control = match kind {
+        FileKind::Public => IMMUTABLE_CACHE_CONTROL,
+        FileKind::Private => REVALIDATE_CACHE_CONTROL,
+    };
+    let mut headers = file_headers(vec![
+        ("content-type".to_string(), content_type.to_string()),
+        ("cache-control".to_string(), cache_control.to_string()),
+        ("accept-ranges".to_string(), "bytes".to_string()),
+    ]);
+
+    let range = req
+        .headers()
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+        .and_then(|(_, value)| parse_range(value, total));
+
+    if let Some((start, end)) = range {
+        let Some(body) = read_built_in(path, start, end - start + 1) else {
+            return not_found().into();
+        };
+        headers.push((
+            "content-range".to_string(),
+            format!("bytes {}-{}/{}", start, end, total),
+        ));
+        headers.push(("content-length".to_string(), body.len().to_string()));
+        return HttpStreamingResponse {
+            status_code: StatusCode::PARTIAL_CONTENT.as_u16(),
+            headers,
+            body: ByteBuf::from(body),
+            upgrade: None,
+            streaming_strategy: None,
+        };
+    }
+
+    let Some(body) = read_built_in(path, 0, SLICE_BYTES) else {
+        return not_found().into();
+    };
+    let streaming_strategy = ((body.len() as u64) < total).then(|| StreamingStrategy::Callback {
+        callback: CallbackFunc::new(
+            ic_cdk::api::canister_self(),
+            "http_request_streaming_callback".to_string(),
+        ),
+        token: StreamingCallbackToken {
+            path: path.to_string(),
+            index: body.len() as u64,
+            content_type: content_type.to_string(),
+            total_length: total,
+        },
+    });
+
+    HttpStreamingResponse {
+        status_code: StatusCode::OK.as_u16(),
+        headers,
+        body: ByteBuf::from(body),
+        upgrade: None,
+        streaming_strategy,
+    }
+}
+
+fn read_built_in(path: &str, offset: u64, len: u64) -> Option<Vec<u8>> {
+    read_state(|state| {
+        with_chunks(|chunks| state.data.built_in_store.read(chunks, path, offset, len))
+    })
+}
+
+/// Hands the HTTP gateway the next slice of a built-in file it is streaming.
+#[query(hidden = true)]
+fn http_request_streaming_callback(token: StreamingCallbackToken) -> StreamingCallbackHttpResponse {
+    let end_of_stream = StreamingCallbackHttpResponse {
+        body: ByteBuf::new(),
+        token: None,
+    };
+
+    // An empty slice means the offset is at or past the end. Handing a token
+    // back then would make the gateway call forever.
+    let body = match read_built_in(&token.path, token.index, SLICE_BYTES) {
+        Some(body) if !body.is_empty() => body,
+        _ => return end_of_stream,
+    };
+
+    let next_index = token.index.saturating_add(body.len() as u64);
+    let next_token = (next_index < token.total_length).then(|| StreamingCallbackToken {
+        index: next_index,
+        ..token
+    });
+
+    StreamingCallbackHttpResponse {
+        body: ByteBuf::from(body),
+        token: next_token,
     }
 }
 
@@ -65,6 +201,18 @@ fn serve_media(req: &HttpRequest, path: &str) -> HttpResponse<'static> {
 async fn http_request_update(req: HttpUpdateRequest<'static>) -> HttpUpdateResponse<'static> {
     let path = req.get_path().expect("Failed to parse request path");
 
+    // A built-in file is served on the raw domain, never through the router.
+    // Registering its redirect would put a self-redirect in the router and in
+    // `media_redirections`, which survives upgrades.
+    let host = req
+        .headers()
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.as_str());
+    if let Some(url) = read_state(|state| built_in_raw_url(state, &path, host)) {
+        return HttpUpdateResponse::from(redirect_to(url));
+    }
+
     let Some(url) = read_state(|state| resolve_media_url(state, &path)) else {
         return HttpUpdateResponse::from(not_found());
     };
@@ -76,6 +224,22 @@ async fn http_request_update(req: HttpUpdateRequest<'static>) -> HttpUpdateRespo
     });
 
     HttpUpdateResponse::from(redirect_to(url))
+}
+
+/// The raw-domain URL of a built-in file, or `None` if the store does not
+/// hold the path. See [raw_url] for how the host is chosen.
+fn built_in_raw_url(
+    state: &RuntimeState,
+    path: &str,
+    request_host: Option<&str>,
+) -> Option<String> {
+    if !state.data.built_in_store.holds(path) {
+        return None;
+    }
+    let this = ic_cdk::api::canister_self();
+    let path = normalize_media_path(path);
+    let rendered = render_media_url_from_state(state, this, &path);
+    Some(raw_url(&rendered, request_host, &this.to_text(), &path))
 }
 
 /// Where a stored file is served from, or `None` if this collection does not
@@ -109,6 +273,14 @@ fn resolve_media_url(state: &RuntimeState, path: &str) -> Option<String> {
 /// and `media_redirections` are keyed leading-slashed, but the content
 /// bookkeeping is keyed by the upload's original `file_path`, which may not be.
 fn resolve_storage_canister(state: &RuntimeState, slashed: &str, bare: &str) -> Option<Principal> {
+    // An entry naming this collection is a built-in upload. It is served by
+    // the store or not at all; a redirect to ourselves would loop.
+    let this = ic_cdk::api::canister_self();
+    let found = find_storage_canister(state, slashed, bare);
+    found.filter(|canister| *canister != this)
+}
+
+fn find_storage_canister(state: &RuntimeState, slashed: &str, bare: &str) -> Option<Principal> {
     for key in [slashed, bare] {
         if let Some(entry) = state
             .data

@@ -8,56 +8,55 @@ The integration tests provide complete coverage of the ICRC7/ICRC37 implementati
 
 ## Prerequisites
 
-- Rust toolchain
-- PocketIC binary
-- Internet Computer SDK (dfx)
+- Rust toolchain with the `wasm32-unknown-unknown` target
+- `ic-wasm` and `candid-extractor` (used by `scripts/build.sh`)
 
-## Setting Up PocketIC
-
-1. Download PocketIC for your platform:
-   - Linux: [Download PocketIC for Linux](https://github.com/dfinity/pocket-ic/releases)
-   - macOS: [Download PocketIC for macOS](https://github.com/dfinity/pocket-ic/releases)
-
-2. Make the binary executable:
-```bash
-chmod +x pocket-ic
-```
-
-3. Set the environment variable:
-```bash
-export POCKET_IC_BIN=/path/to/pocket-ic
-```
+The PocketIC server needs no setup. The `pocket-ic` crate downloads the exact
+server version it requires into the system temp directory on first use. To use
+a binary you already have, point `POCKET_IC_BIN` at it; a binary of any other
+version is ignored and the right one is downloaded.
 
 ## Running Tests
 
-### Build All Components
+From the repository root:
 
-First, build all components:
 ```bash
-bash ./scripts/build_all.sh
+./scripts/run_integration_tests.sh
 ```
 
-### Run Integration Tests
+It builds the release wasms and the `inttest` build of core_nft that the tests
+load, then runs the suite. Useful variants:
 
-Run the complete test suite:
 ```bash
-bash ./scripts/run_integrations_tests.sh
+# Skip the wasm builds (CI does this; its build job already made them).
+./scripts/run_integration_tests.sh --no-build
+
+# Run a subset: arguments after `--` go to the test binary.
+./scripts/run_integration_tests.sh --no-build -- test_icrc37
+
+# Show canister logs (muted by default) and run one test at a time.
+POCKET_IC_MUTE_SERVER= TEST_THREADS=1 ./scripts/run_integration_tests.sh --no-build -- test_icrc37
 ```
 
-## Common issues and solutions:
+## Writing tests
 
-1. **PocketIC Not Found**
-   - Verify POCKET_IC_BIN is set correctly
-   - Check binary permissions
+Every `#[test]` starts its own PocketIC instance, and each instance compiles
+the core_nft wasm from scratch, which costs a few seconds. Prefer adding
+assertions to an existing test that already has the right setup over adding a
+new test.
 
-2. **Build Failures**
-   - Ensure all dependencies are installed
-   - Check Rust toolchain version
+Setups in `core_suite/setup/mod.rs` install collections with built-in storage
+(files kept in the collection's own stable memory). Use a `legacy_*` setup, or
+`old_test_setup`, only when the test is about storage sub-canisters or about
+collections created before built-in storage: each sub-canister a test spawns is
+another wasm to compile.
 
-3. **Test Failures**
-   - Check test environment setup
-   - Verify test data
-   - Review error messages
+## Common issues and solutions
+
+1. **Test failures**
+   - Rerun the failing test alone with canister logs shown (see above)
+   - Check that `src/core_nft/wasm/core_nft_canister_inttest.wasm.gz` was
+     rebuilt after your last change to the canister (`./scripts/build.sh --inttest`)
 
 ## Contributing
 

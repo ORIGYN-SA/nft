@@ -223,40 +223,62 @@ impl PublicContentSystem {
         &mut self,
         file_path: &String,
     ) -> Result<(), FinalizeUploadError> {
-        let entry = if self.temp_file_cache.contains_key(file_path) {
-            self.temp_file_cache
-                .get_mut(file_path)
-                .ok_or(FinalizeUploadError::UploadNotStarted)?
-        } else {
-            // FIX: Match the targeted search logic from chunk registration
-            let token_ids = self
-                .file_to_nfts
-                .get(file_path)
-                .ok_or(FinalizeUploadError::UploadNotStarted)?;
-            let mut target = None;
+        let entry = self.entry_to_finalize(file_path)?;
+        Self::finish_upload(entry, true)
+    }
 
-            for tid in token_ids {
-                if let Some(rec) = self.nft_public.get(tid) {
-                    if let Some((name, e)) = rec
-                        .entries
-                        .iter()
-                        .find(|(_, e)| &e.storage_path == file_path)
-                    {
-                        if e.state == UploadState::InProgress || e.state == UploadState::Init {
-                            target = Some((tid.clone(), name.clone()));
-                            break;
-                        }
+    /// Finalizes an upload whose bytes the collection holds in its own stable
+    /// memory. `received_chunks` only marks which chunks arrived, with no
+    /// bytes, so the size was checked by the store and is not summed here.
+    pub fn finalize_built_in_register(
+        &mut self,
+        file_path: &String,
+    ) -> Result<(), FinalizeUploadError> {
+        let entry = self.entry_to_finalize(file_path)?;
+        Self::finish_upload(entry, false)
+    }
+
+    fn entry_to_finalize(
+        &mut self,
+        file_path: &String,
+    ) -> Result<&mut PublicEntry, FinalizeUploadError> {
+        if self.temp_file_cache.contains_key(file_path) {
+            return self
+                .temp_file_cache
+                .get_mut(file_path)
+                .ok_or(FinalizeUploadError::UploadNotStarted);
+        }
+
+        // FIX: Match the targeted search logic from chunk registration
+        let token_ids = self
+            .file_to_nfts
+            .get(file_path)
+            .ok_or(FinalizeUploadError::UploadNotStarted)?;
+        let mut target = None;
+
+        for tid in token_ids {
+            if let Some(rec) = self.nft_public.get(tid) {
+                if let Some((name, e)) = rec
+                    .entries
+                    .iter()
+                    .find(|(_, e)| &e.storage_path == file_path)
+                {
+                    if e.state == UploadState::InProgress || e.state == UploadState::Init {
+                        target = Some((tid.clone(), name.clone()));
+                        break;
                     }
                 }
             }
+        }
 
-            let (t_id, e_name) = target.ok_or(FinalizeUploadError::UploadNotStarted)?;
-            self.nft_public
-                .get_mut(&t_id)
-                .and_then(|rec| rec.entries.get_mut(&e_name))
-                .ok_or(FinalizeUploadError::UploadNotStarted)?
-        };
+        let (t_id, e_name) = target.ok_or(FinalizeUploadError::UploadNotStarted)?;
+        self.nft_public
+            .get_mut(&t_id)
+            .and_then(|rec| rec.entries.get_mut(&e_name))
+            .ok_or(FinalizeUploadError::UploadNotStarted)
+    }
 
+    fn finish_upload(entry: &mut PublicEntry, sum_bytes: bool) -> Result<(), FinalizeUploadError> {
         if entry.state != UploadState::Init && entry.state != UploadState::InProgress {
             return Err(FinalizeUploadError::UploadAlreadyFinalized);
         }
@@ -270,14 +292,16 @@ impl PublicContentSystem {
             return Err(FinalizeUploadError::IncompleteUpload);
         }
 
-        let actual_size: u64 = pending
-            .received_chunks
-            .values()
-            .map(|c: &Vec<u8>| c.len() as u64)
-            .sum();
+        if sum_bytes {
+            let actual_size: u64 = pending
+                .received_chunks
+                .values()
+                .map(|c: &Vec<u8>| c.len() as u64)
+                .sum();
 
-        if actual_size != entry.file_size {
-            return Err(FinalizeUploadError::FileSizeMismatch);
+            if actual_size != entry.file_size {
+                return Err(FinalizeUploadError::FileSizeMismatch);
+            }
         }
 
         entry.state = UploadState::Finalized;
@@ -886,6 +910,37 @@ mod tests {
         assert!(matches!(
             result,
             Err(crate::finalize_upload::FinalizeUploadError::FileSizeMismatch)
+        ));
+    }
+
+    #[test]
+    fn finalize_built_in_register_counts_chunks_without_bytes() {
+        let mut system = make_system();
+        let path = "vid/clip.mp4".to_string();
+
+        system
+            .init_upload_register(path.clone(), dummy_principal(), path.clone(), 2, 2_000, 0)
+            .unwrap();
+        // Built-in uploads record that a chunk arrived, not its bytes.
+        system
+            .upload_chunk_register(&path, Nat::from(0u64), vec![])
+            .unwrap();
+        assert!(matches!(
+            system.finalize_built_in_register(&path),
+            Err(crate::finalize_upload::FinalizeUploadError::IncompleteUpload)
+        ));
+
+        system
+            .upload_chunk_register(&path, Nat::from(1u64), vec![])
+            .unwrap();
+        system.finalize_built_in_register(&path).unwrap();
+
+        let entry = system.temp_file_cache.get(&path).unwrap();
+        assert_eq!(entry.state, UploadState::Finalized);
+        assert!(entry.pending_upload.is_none());
+        assert!(matches!(
+            system.finalize_built_in_register(&path),
+            Err(crate::finalize_upload::FinalizeUploadError::UploadAlreadyFinalized)
         ));
     }
 

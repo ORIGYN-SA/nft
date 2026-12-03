@@ -192,6 +192,9 @@ type CollectionSettings = record {
   // Tokens can't be burned, and every edit logs the full previous and
   // new metadata.
   permanent : bool;
+  // Uploaded files live in the collection's own stable memory, not in
+  // storage sub-canisters.
+  built_in_storage : bool;
 };
 type ConsentInfo = record {
   metadata : ConsentMessageMetadata;
@@ -351,6 +354,10 @@ type InitArgs = record {
   // Cycle settings for storage sub-canisters. `None` uses the defaults.
   storage_cycles : opt StorageCyclesConfig;
   default_take_value : opt nat;
+  // Keeps the collection's uploaded files in its own stable memory instead
+  // of storage sub-canisters. Fixed for the life of the canister; `None` is
+  // `false`.
+  built_in_storage : opt bool;
   max_canister_storage_threshold : opt nat;
   logo : opt text;
   permitted_drift : opt nat;

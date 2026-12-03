@@ -160,34 +160,31 @@ impl PrivateContentSystem {
             .temp_file_cache
             .get_mut(hash)
             .ok_or(PrivateContentError::NotFound)?;
+        finish_pending(
+            entry,
+            PrivateContentStatus::PendingUpload,
+            PrivateContentStatus::PendingMinting,
+            true,
+        )
+    }
 
-        if entry.status != PrivateContentStatus::PendingUpload {
-            return Err(PrivateContentError::InvalidStateTransition);
-        }
-
-        let pending = entry
-            .pending_upload
-            .as_ref()
-            .ok_or(PrivateContentError::InvalidStateTransition)?;
-
-        if pending.received_chunks.len() != pending.expected_chunks {
-            return Err(PrivateContentError::InvalidChunk);
-        }
-
-        let actual_size: u64 = pending
-            .received_chunks
-            .values()
-            .map(|c| c.len() as u64)
-            .sum();
-
-        if actual_size != entry.file_size {
-            return Err(PrivateContentError::ContentTooLarge);
-        }
-
-        entry.status = PrivateContentStatus::PendingMinting;
-        entry.pending_upload = None;
-
-        Ok(())
+    /// [Self::finalize_upload_register] for an upload whose bytes the
+    /// collection holds in its own stable memory. `received_chunks` only marks
+    /// which chunks arrived, so the size was checked by the store instead.
+    pub fn finalize_built_in_upload_register(
+        &mut self,
+        hash: &Sha256Hash,
+    ) -> Result<(), PrivateContentError> {
+        let entry = self
+            .temp_file_cache
+            .get_mut(hash)
+            .ok_or(PrivateContentError::NotFound)?;
+        finish_pending(
+            entry,
+            PrivateContentStatus::PendingUpload,
+            PrivateContentStatus::PendingMinting,
+            false,
+        )
     }
 
     pub fn cancel_upload(&mut self, entry_hash: &Sha256Hash) -> Result<(), PrivateContentError> {
@@ -424,29 +421,68 @@ impl PrivateContentSystem {
         token_id: &Nat,
         entry_name: &str,
     ) -> Result<(), PrivateContentError> {
-        let record = self
-            .nft_private
-            .get_mut(token_id)
-            .ok_or(PrivateContentError::NotFound)?;
+        let entry = self.nft_entry_mut(token_id, entry_name)?;
+        finish_pending(
+            entry,
+            PrivateContentStatus::PendingReencryption,
+            PrivateContentStatus::Active,
+            true,
+        )
+    }
 
-        let entry = record
+    /// [Self::finalize_reupload_register] for a reupload whose bytes the
+    /// collection holds in its own stable memory.
+    pub fn finalize_built_in_reupload_register(
+        &mut self,
+        token_id: &Nat,
+        entry_name: &str,
+    ) -> Result<(), PrivateContentError> {
+        let entry = self.nft_entry_mut(token_id, entry_name)?;
+        finish_pending(
+            entry,
+            PrivateContentStatus::PendingReencryption,
+            PrivateContentStatus::Active,
+            false,
+        )
+    }
+
+    fn nft_entry_mut(
+        &mut self,
+        token_id: &Nat,
+        entry_name: &str,
+    ) -> Result<&mut PrivateEntry, PrivateContentError> {
+        self.nft_private
+            .get_mut(token_id)
+            .ok_or(PrivateContentError::NotFound)?
             .entries
             .get_mut(entry_name)
-            .ok_or(PrivateContentError::NotFound)?;
+            .ok_or(PrivateContentError::NotFound)
+    }
+}
 
-        if entry.status != PrivateContentStatus::PendingReencryption {
-            return Err(PrivateContentError::InvalidStateTransition);
-        }
+/// Closes the pending upload of `entry`, which must be in `from`, and moves it
+/// to `to`. `sum_bytes` checks the received chunk bytes add up to the file
+/// size; uploads whose bytes are held elsewhere have that checked there.
+fn finish_pending(
+    entry: &mut PrivateEntry,
+    from: PrivateContentStatus,
+    to: PrivateContentStatus,
+    sum_bytes: bool,
+) -> Result<(), PrivateContentError> {
+    if entry.status != from {
+        return Err(PrivateContentError::InvalidStateTransition);
+    }
 
-        let pending = entry
-            .pending_upload
-            .as_ref()
-            .ok_or(PrivateContentError::InvalidStateTransition)?;
+    let pending = entry
+        .pending_upload
+        .as_ref()
+        .ok_or(PrivateContentError::InvalidStateTransition)?;
 
-        if pending.received_chunks.len() != pending.expected_chunks {
-            return Err(PrivateContentError::InvalidChunk);
-        }
+    if pending.received_chunks.len() != pending.expected_chunks {
+        return Err(PrivateContentError::InvalidChunk);
+    }
 
+    if sum_bytes {
         let actual_size: u64 = pending
             .received_chunks
             .values()
@@ -456,13 +492,12 @@ impl PrivateContentSystem {
         if actual_size != entry.file_size {
             return Err(PrivateContentError::ContentTooLarge);
         }
-
-        // Transition back to active
-        entry.status = PrivateContentStatus::Active;
-        entry.pending_upload = None;
-
-        Ok(())
     }
+
+    entry.status = to;
+    entry.pending_upload = None;
+
+    Ok(())
 }
 
 #[derive(CandidType, Serialize, Deserialize, Clone, Debug)]
@@ -666,4 +701,89 @@ pub fn resolve_readers(
     let mut readers = default_readers.clone();
     readers.extend(entry_readers.clone()); // entry_readers has priority and overwrites all the readers accesses
     readers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending_entry(status: PrivateContentStatus, expected_chunks: usize) -> PrivateEntry {
+        PrivateEntry {
+            status,
+            readers: HashMap::new(),
+            hash: [7u8; 32],
+            salt: vec![],
+            plaintext_size: 32,
+            file_size: 32,
+            encryption_mode: EncryptionMode::AES256,
+            canonical_identity: vec![],
+            previous_canonical_identity: None,
+            storage_canister_id: Principal::anonymous(),
+            storage_path: "p/secret".to_string(),
+            pending_upload: Some(PendingUpload {
+                expected_chunks,
+                received_chunks: HashMap::new(),
+                chunk_size: CHUNK_SIZE,
+                timestamp_ns: 0,
+            }),
+            format_version: 1,
+        }
+    }
+
+    fn system_with(entry: PrivateEntry) -> PrivateContentSystem {
+        let mut system = PrivateContentSystem::default();
+        system.temp_file_cache.insert(entry.hash, entry);
+        system
+    }
+
+    #[test]
+    fn built_in_finalize_counts_chunk_markers_without_bytes() {
+        let hash = [7u8; 32];
+        let mut system = system_with(pending_entry(PrivateContentStatus::PendingUpload, 2));
+        // Built-in uploads record that a chunk arrived, not its bytes.
+        system.upload_chunk_register(&hash, 0, vec![]).unwrap();
+        assert!(matches!(
+            system.finalize_built_in_upload_register(&hash),
+            Err(PrivateContentError::InvalidChunk)
+        ));
+        system.upload_chunk_register(&hash, 1, vec![]).unwrap();
+
+        // The byte-summing finalize would refuse empty markers.
+        assert!(matches!(
+            system.clone().finalize_upload_register(&hash),
+            Err(PrivateContentError::ContentTooLarge)
+        ));
+        system.finalize_built_in_upload_register(&hash).unwrap();
+
+        let entry = &system.temp_file_cache[&hash];
+        assert_eq!(entry.status, PrivateContentStatus::PendingMinting);
+        assert!(entry.pending_upload.is_none());
+    }
+
+    #[test]
+    fn built_in_reupload_finalize_returns_the_entry_to_active() {
+        let mut system = PrivateContentSystem::default();
+        let token_id = Nat::from(3u64);
+        let mut record = NftPrivateRecord::new();
+        record.entries.insert(
+            "doc".to_string(),
+            pending_entry(PrivateContentStatus::PendingReencryption, 1),
+        );
+        system.nft_private.insert(token_id.clone(), record);
+
+        system
+            .reupload_chunk_register(&token_id, "doc", 0, vec![])
+            .unwrap();
+        system
+            .finalize_built_in_reupload_register(&token_id, "doc")
+            .unwrap();
+
+        let entry = system.get_nft_private_entry(token_id.clone(), "doc").unwrap();
+        assert_eq!(entry.status, PrivateContentStatus::Active);
+        assert!(entry.pending_upload.is_none());
+        assert!(matches!(
+            system.finalize_built_in_reupload_register(&token_id, "doc"),
+            Err(PrivateContentError::InvalidStateTransition)
+        ));
+    }
 }

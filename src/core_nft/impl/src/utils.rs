@@ -65,6 +65,12 @@ pub fn normalize_media_path(path: &str) -> String {
     }
 }
 
+/// Whether two spellings of an upload path name the same file. A storage
+/// canister, like the built-in store, ignores leading slashes.
+pub fn same_storage_path(a: &str, b: &str) -> bool {
+    a.trim_start_matches('/') == b.trim_start_matches('/')
+}
+
 pub fn check_memo(memo: &Option<serde_bytes::ByteBuf>) -> Result<(), String> {
     if let Some(ref memo) = memo {
         let max_memo_size: usize = usize::try_from(
@@ -140,7 +146,7 @@ pub fn update_token_meta(previous: Icrc3Value, new: Icrc3Value, log: LogMode) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{check_metadata_batch, update_token_meta};
+    use super::{check_metadata_batch, same_storage_path, update_token_meta};
     use candid::Nat;
     use core_nft_common::types::management::update_nft_metadata_batch::{
         Item, LogMode, MAX_METADATA_BATCH_ITEMS,
@@ -169,6 +175,16 @@ mod tests {
             ICRC3Value::Blob(bytes) => hex::encode(bytes),
             other => panic!("not a blob: {:?}", other),
         }
+    }
+
+    #[test]
+    fn storage_paths_compare_without_leading_slashes() {
+        assert!(same_storage_path("p/a.bin", "p/a.bin"));
+        assert!(same_storage_path("/p/a.bin", "p/a.bin"));
+        assert!(same_storage_path("p/a.bin", "//p/a.bin"));
+        assert!(!same_storage_path("p/a.bin", "p/b.bin"));
+        assert!(!same_storage_path("p/a.bin", "p/a.bin/"));
+        assert!(!same_storage_path("P/a.bin", "p/a.bin"));
     }
 
     #[test]

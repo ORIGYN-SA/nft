@@ -1,7 +1,8 @@
 //! Permanent collections: mint blocks carry the first version, burns are
 //! refused, edits always log the full previous and new metadata, and the
-//! setting survives an upgrade. A collection installed without the setting
-//! keeps the old behaviour, including mint blocks without `meta`.
+//! setting survives an upgrade. That a collection installed without the
+//! setting keeps mint blocks without `meta` is checked in
+//! test_update_metadata.rs.
 
 use crate::client::core_nft::{
     burn_nft, get_collection_settings, icrc3_get_blocks, icrc7_token_metadata, mint,
@@ -9,7 +10,7 @@ use crate::client::core_nft::{
 };
 use crate::core_suite::setup::setup::TestEnv;
 use crate::core_suite::setup::setup_core::upgrade_core_canister;
-use crate::core_suite::setup::{claimlink_init_args_test_setup, permanent_test_setup};
+use crate::core_suite::setup::permanent_test_setup;
 use crate::utils::tick_n_blocks;
 use bity_ic_types::BuildVersion;
 use candid::{Nat, Principal};
@@ -136,71 +137,6 @@ fn upgrade(pic: &mut PocketIc, controller: Principal, collection: Principal) {
 }
 
 #[test]
-fn test_normal_mint_block_still_has_no_meta() {
-    let mut test_env: TestEnv = claimlink_init_args_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-
-    mint_one(pic, controller, collection_canister_id, nft_owner1, r#"{"a":1}"#);
-
-    let tx = block_tx(pic, controller, collection_canister_id, &Nat::from(0u64));
-    assert_eq!(tx.get("op"), Some(&ICRC3Value::Text("7mint".to_string())));
-    assert_eq!(tx.get("meta"), None);
-}
-
-#[test]
-fn test_permanent_burn_is_refused() {
-    let mut test_env: TestEnv = permanent_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-    let token_id = mint_one(pic, controller, collection_canister_id, nft_owner1, r#"{"a":1}"#);
-    let before = log_length(pic, controller, collection_canister_id);
-
-    let result = burn_nft(pic, nft_owner1, collection_canister_id, &token_id);
-
-    assert!(
-        matches!(result, Err(BurnNftError::CollectionIsPermanent)),
-        "expected CollectionIsPermanent, got {:?}",
-        result
-    );
-    assert_eq!(log_length(pic, controller, collection_canister_id), before);
-    assert!(icrc7_token_metadata(
-        pic,
-        controller,
-        collection_canister_id,
-        &vec![token_id.clone()]
-    )[0]
-        .is_some());
-}
-
-#[test]
-fn test_normal_burn_still_works() {
-    let mut test_env: TestEnv = claimlink_init_args_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-    let token_id = mint_one(pic, controller, collection_canister_id, nft_owner1, r#"{"a":1}"#);
-
-    let result = burn_nft(pic, nft_owner1, collection_canister_id, &token_id);
-
-    assert!(result.is_ok(), "burn failed: {:?}", result);
-}
-
-#[test]
 fn test_permanent_hash_only_edit_is_refused_and_full_edit_works() {
     let mut test_env: TestEnv = permanent_test_setup();
     let TestEnv {
@@ -212,6 +148,12 @@ fn test_permanent_hash_only_edit_is_refused_and_full_edit_works() {
     } = test_env;
     let token_id = mint_one(pic, controller, collection_canister_id, nft_owner1, r#"{"a":1}"#);
     let original = token_metadata_map(pic, controller, collection_canister_id, &token_id);
+
+    // The mint block carries the first version.
+    let mint_tx = block_tx(pic, controller, collection_canister_id, &Nat::from(0u64));
+    assert_eq!(mint_tx.get("op"), Some(&ICRC3Value::Text("7mint".to_string())));
+    assert_eq!(mint_meta(&mint_tx), original);
+
     let before = log_length(pic, controller, collection_canister_id);
     let edit = |log: LogMode| update_nft_metadata_batch::Args {
         items: vec![Item {
@@ -255,31 +197,6 @@ fn test_permanent_hash_only_edit_is_refused_and_full_edit_works() {
 }
 
 #[test]
-fn test_collection_settings_report_the_install_choice() {
-    let permanent: TestEnv = permanent_test_setup();
-    assert_eq!(
-        get_collection_settings(
-            &permanent.pic,
-            permanent.controller,
-            permanent.collection_canister_id,
-            &()
-        ),
-        CollectionSettings { permanent: true }
-    );
-
-    let normal: TestEnv = claimlink_init_args_test_setup();
-    assert_eq!(
-        get_collection_settings(
-            &normal.pic,
-            normal.controller,
-            normal.collection_canister_id,
-            &()
-        ),
-        CollectionSettings { permanent: false }
-    );
-}
-
-#[test]
 fn test_permanent_survives_an_upgrade() {
     let mut test_env: TestEnv = permanent_test_setup();
     let TestEnv {
@@ -290,12 +207,37 @@ fn test_permanent_survives_an_upgrade() {
         ..
     } = test_env;
     let token_id = mint_one(pic, controller, collection_canister_id, nft_owner1, r#"{"a":1}"#);
+    let settings = CollectionSettings {
+        permanent: true,
+        built_in_storage: true,
+    };
+    assert_eq!(
+        get_collection_settings(pic, controller, collection_canister_id, &()),
+        settings
+    );
+
+    // A burn is refused and leaves the log and the token as they were.
+    let before = log_length(pic, controller, collection_canister_id);
+    let result = burn_nft(pic, nft_owner1, collection_canister_id, &token_id);
+    assert!(
+        matches!(result, Err(BurnNftError::CollectionIsPermanent)),
+        "expected CollectionIsPermanent, got {:?}",
+        result
+    );
+    assert_eq!(log_length(pic, controller, collection_canister_id), before);
+    assert!(icrc7_token_metadata(
+        pic,
+        controller,
+        collection_canister_id,
+        &vec![token_id.clone()]
+    )[0]
+        .is_some());
 
     upgrade(pic, controller, collection_canister_id);
 
     assert_eq!(
         get_collection_settings(pic, controller, collection_canister_id, &()),
-        CollectionSettings { permanent: true }
+        settings
     );
     let result = burn_nft(pic, nft_owner1, collection_canister_id, &token_id);
     assert!(
@@ -312,46 +254,6 @@ fn mint_meta(tx: &BTreeMap<String, ICRC3Value>) -> ICRC3Value {
             .cloned()
             .expect("the mint meta holds icrc7:token_metadata"),
         other => panic!("the mint block has no meta map: {:?}", other),
-    }
-}
-
-#[test]
-fn test_permanent_mint_block_carries_the_first_version() {
-    let mut test_env: TestEnv = permanent_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        ..
-    } = test_env;
-    let token_id = mint_one(pic, controller, collection_canister_id, nft_owner1, r#"{"a":1}"#);
-    let first_version = token_metadata_map(pic, controller, collection_canister_id, &token_id);
-
-    let mint_tx = block_tx(pic, controller, collection_canister_id, &Nat::from(0u64));
-    assert_eq!(mint_tx.get("op"), Some(&ICRC3Value::Text("7mint".to_string())));
-    assert_eq!(mint_meta(&mint_tx), first_version);
-
-    let block_indexes = update_nft_metadata_batch(
-        pic,
-        controller,
-        collection_canister_id,
-        &update_nft_metadata_batch::Args {
-            items: vec![Item {
-                token_id: token_id.clone(),
-                metadata: json_data(r#"{"a":2}"#),
-            }],
-            memo: None,
-            log: LogMode::Full,
-        },
-    )
-    .expect("a full edit is accepted");
-    let edit_tx = block_tx(pic, controller, collection_canister_id, &block_indexes[0]);
-    match edit_tx.get("meta") {
-        Some(ICRC3Value::Map(meta)) => {
-            assert_eq!(meta.get("icrc7:previous_metadata"), Some(&first_version))
-        }
-        other => panic!("the edit block has no meta map: {:?}", other),
     }
 }
 

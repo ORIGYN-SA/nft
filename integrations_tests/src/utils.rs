@@ -15,7 +15,7 @@ use ic_agent::Agent;
 use ic_http_gateway::{HttpGatewayClient, HttpGatewayRequestArgs};
 use icrc_ledger_types::icrc::generic_value::ICRC3Value;
 use icrc_ledger_types::icrc1::account::Account;
-use pocket_ic::PocketIc;
+use pocket_ic::{PocketIc, PocketIcBuilder};
 use rand::{rng, RngCore};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -267,6 +267,24 @@ pub fn storage_canister_for_path(
     .unwrap_or_else(|e| panic!("location {location} is not a canister url: {e}"))
 }
 
+/// A fresh PocketIC instance with the only two subnets the canisters need, its
+/// clock already pinned to wall time (see [`pin_clock_to_wall_time`]).
+///
+/// The fiduciary subnet holds the threshold keys, `dfx_test_key` among them, that
+/// the vetKD calls of the private-content flow sign with. The application subnet
+/// is where every canister created without an explicit id lands: the collection,
+/// the index, and the storage sub-canisters a collection spawns. core_nft calls
+/// nothing on the NNS, so no NNS, SNS or system subnet is built: each extra subnet
+/// costs every test memory, setup time and work on every `tick()`.
+pub fn new_pocket_ic() -> PocketIc {
+    let pic = PocketIcBuilder::new()
+        .with_fiduciary_subnet()
+        .with_application_subnet()
+        .build();
+    pin_clock_to_wall_time(&pic);
+    pic
+}
+
 /// Moves a fresh PocketIC instance from its 2021 genesis clock up to (roughly)
 /// wall time, before any canister exists.
 ///
@@ -357,13 +375,23 @@ pub fn raw_get(
     })
 }
 
+/// The canister a redirect `location` points at: the first label of its host,
+/// whichever scheme it carries. A storage canister's redirect follows the
+/// collection's test mode, the built-in store's follows the request's host, so
+/// the scheme says nothing about which canister answered.
+pub fn canister_of_url(url: &str) -> Principal {
+    let host = url.split("://").last().unwrap_or(url);
+    let label = host.split(['.', '/', ':']).next().unwrap_or(host);
+    Principal::from_str(label).unwrap_or_else(|e| panic!("{url} names no canister: {e}"))
+}
+
 // Helper function to fetch JSON metadata via HTTP with redirections
 pub fn fetch_metadata_json(
     rt: &tokio::runtime::Runtime,
     http_gateway: &HttpGatewayClient,
     collection_canister_id: Principal,
     metadata_file_path: &str,
-    test_mode: bool,
+    _test_mode: bool,
 ) -> serde_json::Value {
     println!("metadata_file_path : {}", metadata_file_path);
 
@@ -380,8 +408,6 @@ pub fn fetch_metadata_json(
             .await
     });
 
-    let http = if test_mode { "http://" } else { "https://" };
-
     assert_eq!(
         response.canister_response.status(),
         307,
@@ -393,15 +419,7 @@ pub fn fetch_metadata_json(
 
         println!("Redirection to: {}", location_str);
 
-        let canister_id = Principal::from_str(
-            location_str
-                .split('.')
-                .next()
-                .unwrap()
-                .replace(http, "")
-                .as_str(),
-        )
-        .unwrap();
+        let canister_id = canister_of_url(location_str);
 
         println!("Canister_id: {}", canister_id);
 
@@ -421,15 +439,7 @@ pub fn fetch_metadata_json(
                 let location_str = location_bis.to_str().unwrap();
                 println!("Second redirection to: {}", location_str);
 
-                let canister_id = Principal::from_str(
-                    location_str
-                        .split('.')
-                        .next()
-                        .unwrap()
-                        .replace("https://", "")
-                        .as_str(),
-                )
-                .unwrap();
+                let canister_id = canister_of_url(location_str);
 
                 let second_redirected_response =
                     raw_get(rt, http_gateway, canister_id, location_str);

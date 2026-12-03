@@ -17,7 +17,13 @@ integration tests:
     KUBERNETES_MEMORY_REQUEST: "5Gi"
     KUBERNETES_CPU_LIMIT: "2"
     KUBERNETES_CPU_REQUEST: "1"
-    POCKET_IC_BIN: ./integrations_tests/pocket-ic
+    # Nobody reads a backtrace's line numbers in CI, and dropping debug info
+    # makes the test crate and its dependencies compile and link much faster.
+    CARGO_PROFILE_DEV_DEBUG: "0"
+    CARGO_INCREMENTAL: "0"
+    # One test per CPU. Peak memory of the test process plus the PocketIC
+    # server was about 2 GiB locally at 2; drop to 1 if the pod runs short.
+    TEST_THREADS: "2"
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes:
@@ -29,5 +35,5 @@ integration tests:
       "integration tests trigger",
     ]
   script:
-    - bash ./scripts/run_integration_tests.sh
+    - bash ./scripts/run_integration_tests.sh --no-build
   timeout: 45m

@@ -1,13 +1,13 @@
 use crate::index_suite::setup::setup_core::setup_core_canister;
 use crate::index_suite::setup::setup_index::setup_index_canister;
-use crate::utils::{pin_clock_to_wall_time, random_principal};
+use crate::utils::{new_pocket_ic, random_principal};
 use bity_ic_types::{CanisterId, Milliseconds};
 use candid::{CandidType, Deserialize, Principal};
 use core_nft_api::init::InitArgs;
 use core_nft_api::lifecycle::Args;
 use index_icrc7_api::lifecycle::init::InitArgs as IndexInitArgs;
 use index_icrc7_api::lifecycle::Args as IndexArgs;
-use pocket_ic::{PocketIc, PocketIcBuilder};
+use pocket_ic::PocketIc;
 
 use std::time::Duration;
 
@@ -78,16 +78,7 @@ impl TestEnvBuilder {
     ) -> TestEnv {
         println!("Start building TestEnv");
 
-        let mut pic = PocketIcBuilder::new()
-            .with_application_subnet()
-            .with_application_subnet()
-            .with_sns_subnet()
-            .with_fiduciary_subnet()
-            .with_nns_subnet()
-            .with_system_subnet()
-            .build();
-
-        pin_clock_to_wall_time(&pic);
+        let mut pic = new_pocket_ic();
 
         self.collection_id = pic.create_canister_with_settings(Some(self.controller.clone()), None);
         self.index_id = pic.create_canister_with_settings(Some(self.controller.clone()), None);

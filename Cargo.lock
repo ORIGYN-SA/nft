@@ -2455,6 +2455,7 @@ dependencies = [
  "candid",
  "core_nft_api",
  "core_nft_common",
+ "flate2",
  "hex",
  "http",
  "http-body-util",

@@ -1,3 +1,4 @@
+mod built_in_uploads;
 mod icrc37;
 pub mod icrc7;
 pub mod management;

@@ -28,7 +28,7 @@ use pocket_ic::{PocketIc, PocketIcBuilder};
 use std::collections::HashMap;
 use std::time::Duration;
 
-const PAGE: usize = 65536;
+pub(crate) const PAGE: usize = 65536;
 const SIZES_AT: usize = 40;
 const TABLE_AT: usize = SIZES_AT + 8 * 255;
 const BUCKETS: usize = 32768;
@@ -40,15 +40,15 @@ const LARGE: usize = 200_000;
 
 /// The memory manager header and bucket table of a canister.
 #[derive(Debug)]
-struct Layout {
+pub(crate) struct Layout {
     allocated: usize,
-    bucket_pages: u64,
+    pub(crate) bucket_pages: u64,
     sizes: Vec<u64>,
     owners: Vec<u8>,
 }
 
 impl Layout {
-    fn read(pic: &PocketIc, canister: Principal) -> Self {
+    pub(crate) fn read(pic: &PocketIc, canister: Principal) -> Self {
         let stable = pic.get_stable_memory(canister);
         assert_eq!(&stable[0..3], b"MGR", "no memory manager header");
         Self {
@@ -75,13 +75,13 @@ impl Layout {
         self
     }
 
-    fn buckets_of(&self, id: u8) -> Vec<usize> {
+    pub(crate) fn buckets_of(&self, id: u8) -> Vec<usize> {
         (0..BUCKETS).filter(|bucket| self.owners[*bucket] == id).collect()
     }
 
     /// Problems a single manager never leaves: a count that would hand out an
     /// owned bucket again, or a memory whose size does not match its buckets.
-    fn problems(&self) -> Vec<String> {
+    pub(crate) fn problems(&self) -> Vec<String> {
         let mut problems = vec![];
         let highest = self.owners.iter().rposition(|owner| *owner != UNALLOCATED);
         let wanted = highest.map_or(0, |bucket| bucket + 1);
@@ -151,6 +151,7 @@ fn init_args(controller: Principal) -> InitArgs {
         vetkd_context: "vetkd_context".to_string(),
         storage_cycles: None,
         permanent: None,
+        built_in_storage: None,
     }
 }
 

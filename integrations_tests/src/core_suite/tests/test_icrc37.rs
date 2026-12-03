@@ -23,831 +23,6 @@ use serde_bytes::ByteBuf;
 use std::time::Duration;
 
 #[test]
-fn test_icrc37_approve_tokens() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-
-    // Mint a token for nft_owner1
-    let mint_return = mint_nft(
-        pic,
-        Account {
-            owner: nft_owner1,
-            subaccount: None,
-        },
-        controller,
-        collection_canister_id,
-        create_default_metadata(),
-    );
-
-    pic.advance_time(Duration::from_secs(1));
-    tick_n_blocks(pic, 5);
-    println!("mint_return: {:?}", mint_return);
-
-    match mint_return {
-        Ok(token_id) => {
-            let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-            let approval_info = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
-
-            println!("approval_info: {:?}", approval_info);
-
-            let approve_args = vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                token_id: token_id.clone(),
-                approval_info: approval_info.clone(),
-            }];
-
-            let approve_response =
-                icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args);
-
-            assert!(approve_response.is_ok());
-            let results = approve_response.unwrap();
-            println!("results: {:?}", results);
-            assert!(results[0].is_some());
-            match results[0].as_ref().unwrap() {
-                icrc37::icrc37_approve_tokens::ApproveTokenResult::Ok(_) => assert!(true),
-                icrc37::icrc37_approve_tokens::ApproveTokenResult::Err(_) => assert!(false),
-            }
-
-            // Verify the approval exists
-            let is_approved = icrc37_is_approved(
-                pic,
-                controller,
-                collection_canister_id,
-                &vec![icrc37::icrc37_is_approved::IsApprovedArg {
-                    spender: Account {
-                        owner: nft_owner2,
-                        subaccount: None,
-                    },
-                    from_subaccount: None,
-                    token_id: token_id.clone(),
-                }],
-            );
-
-            assert_eq!(is_approved[0], true);
-        }
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
-}
-
-#[test]
-fn test_icrc37_approve_collection() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-
-    let mint_return = mint_nft(
-        pic,
-        Account {
-            owner: controller,
-            subaccount: None,
-        },
-        controller,
-        collection_canister_id,
-        create_default_metadata(),
-    );
-
-    match mint_return {
-        Ok(token_id) => {}
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
-    let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-    let approval_info = icrc37::ApprovalInfo {
-        spender: Account {
-            owner: nft_owner2,
-            subaccount: None,
-        },
-        from_subaccount: None,
-        expires_at: None,
-        memo: None,
-        created_at_time: current_time,
-    };
-
-    let approve_args = vec![icrc37::icrc37_approve_collection::ApproveCollectionArg {
-        approval_info: approval_info.clone(),
-    }];
-
-    let approve_response =
-        icrc37_approve_collection(pic, controller, collection_canister_id, &approve_args);
-
-    assert!(approve_response.is_ok());
-    let results = approve_response.unwrap();
-    assert!(results[0].is_some());
-    match results[0].as_ref().unwrap() {
-        icrc37::icrc37_approve_collection::ApproveCollectionResult::Ok(_) => assert!(true),
-        icrc37::icrc37_approve_collection::ApproveCollectionResult::Err(_) => {
-            assert!(false, "Approve collection failed");
-        }
-    }
-
-    // Verify the collection approval exists
-    let approvals: core_nft_common::types::icrc37::icrc37_get_collection_approvals::Response =
-        crate::client::pocket::unwrap_response(
-            pic.query_call(
-                collection_canister_id,
-                controller,
-                "icrc37_get_collection_approvals",
-                Encode!(
-                    &Account {
-                        owner: controller,
-                        subaccount: None,
-                    },
-                    &(),
-                    &()
-                )
-                .unwrap(),
-            ),
-        );
-
-    println!("approvals: {:?}", approvals);
-
-    assert!(!approvals.is_empty());
-    assert_eq!(approvals[0].approval_info.spender.owner, nft_owner2);
-}
-
-#[test]
-fn test_icrc37_revoke_token_approvals() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-
-    // Mint a token and approve it first
-    let mint_return = mint_nft(
-        pic,
-        Account {
-            owner: nft_owner1,
-            subaccount: None,
-        },
-        controller,
-        collection_canister_id,
-        create_default_metadata(),
-    );
-
-    match mint_return {
-        Ok(token_id) => {
-            let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-            // First approve the token
-            let approval_info = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
-
-            let approve_args = vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                token_id: token_id.clone(),
-                approval_info: approval_info.clone(),
-            }];
-
-            let _ = icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args);
-
-            // Now revoke the approval
-            let revoke_args = vec![
-                icrc37::icrc37_revoke_token_approvals::RevokeTokenApprovalArg {
-                    spender: Some(Account {
-                        owner: nft_owner2,
-                        subaccount: None,
-                    }),
-                    from_subaccount: None,
-                    token_id: token_id.clone(),
-                    memo: None,
-                    created_at_time: Some(current_time),
-                },
-            ];
-
-            let revoke_response = icrc37_revoke_token_approvals(
-                pic,
-                nft_owner1,
-                collection_canister_id,
-                &revoke_args,
-            );
-
-            assert!(revoke_response.is_ok());
-            let results = revoke_response.unwrap();
-            assert!(results[0].is_some());
-            match results[0].as_ref().unwrap() {
-                icrc37::icrc37_revoke_token_approvals::RevokeTokenApprovalResponse::Ok(_) => {
-                    assert!(true)
-                }
-                icrc37::icrc37_revoke_token_approvals::RevokeTokenApprovalResponse::Err(_) => {
-                    assert!(false)
-                }
-            }
-
-            // Verify the approval is gone
-            let is_approved = icrc37_is_approved(
-                pic,
-                controller,
-                collection_canister_id,
-                &vec![icrc37::icrc37_is_approved::IsApprovedArg {
-                    spender: Account {
-                        owner: nft_owner2,
-                        subaccount: None,
-                    },
-                    from_subaccount: None,
-                    token_id: token_id.clone(),
-                }],
-            );
-
-            assert_eq!(is_approved[0], false);
-        }
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
-}
-
-#[test]
-fn test_icrc37_transfer_from() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-
-    // Mint a token and approve it first
-    let mint_return = mint_nft(
-        pic,
-        Account {
-            owner: nft_owner1,
-            subaccount: None,
-        },
-        controller,
-        collection_canister_id,
-        create_default_metadata(),
-    );
-
-    match mint_return {
-        Ok(token_id) => {
-            let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-            // First approve the token
-            let approval_info = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
-
-            let approve_args = vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                token_id: token_id.clone(),
-                approval_info: approval_info.clone(),
-            }];
-
-            let _ = icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args);
-
-            // Now transfer from nft_owner1 to nft_owner2 using nft_owner2's approval
-            let transfer_args = vec![icrc37::icrc37_transfer_from::TransferFromArg {
-                spender_subaccount: None,
-                from: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                to: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                token_id: token_id.clone(),
-                memo: None,
-                created_at_time: Some(current_time),
-            }];
-
-            let transfer_response =
-                icrc37_transfer_from(pic, nft_owner2, collection_canister_id, &transfer_args);
-
-            assert!(transfer_response.is_ok());
-            let results = transfer_response.unwrap();
-            assert!(results[0].is_some());
-            match results[0].as_ref().unwrap() {
-                icrc37::icrc37_transfer_from::TransferFromResult::Ok(_) => assert!(true),
-                icrc37::icrc37_transfer_from::TransferFromResult::Err(_) => assert!(false),
-            }
-
-            // Verify the token is now owned by nft_owner2
-            let owner_of = icrc7_owner_of(
-                pic,
-                controller,
-                collection_canister_id,
-                &vec![token_id.clone()],
-            );
-
-            assert_eq!(
-                owner_of[0],
-                Some(Account {
-                    owner: nft_owner2,
-                    subaccount: None
-                })
-            );
-        }
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
-}
-
-#[test]
-fn test_icrc37_max_approvals_per_token_or_collection() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-
-    let max_approvals =
-        icrc37_max_approvals_per_token_or_collection(pic, controller, collection_canister_id, &());
-    assert_eq!(max_approvals, Some(Nat::from(10u64)));
-}
-
-#[test]
-fn test_icrc37_max_revoke_approvals() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-
-    let max_revoke_approvals =
-        icrc37_max_revoke_approvals(pic, controller, collection_canister_id, &());
-    assert_eq!(max_revoke_approvals, Some(Nat::from(10u64)));
-}
-
-#[test]
-fn test_icrc37_transfer_from_unauthorized_account() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-
-    let nft_owner3 = random_principal();
-
-    let mint_return = mint_nft(
-        pic,
-        Account {
-            owner: nft_owner1,
-            subaccount: None,
-        },
-        controller,
-        collection_canister_id,
-        create_default_metadata(),
-    );
-
-    match mint_return {
-        Ok(token_id) => {
-            let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-            let approval_info = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
-
-            let approve_args = vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                token_id: token_id.clone(),
-                approval_info: approval_info.clone(),
-            }];
-
-            let _ = icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args);
-
-            // Try to transfer using nft_owner3 (unauthorized)
-            let transfer_args = vec![icrc37::icrc37_transfer_from::TransferFromArg {
-                spender_subaccount: None,
-                from: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                to: Account {
-                    owner: nft_owner3,
-                    subaccount: None,
-                },
-                token_id: token_id.clone(),
-                memo: None,
-                created_at_time: Some(current_time),
-            }];
-
-            let transfer_response =
-                icrc37_transfer_from(pic, nft_owner3, collection_canister_id, &transfer_args);
-
-            assert!(transfer_response.is_ok());
-            let results = transfer_response.unwrap();
-            assert!(results[0].is_some());
-            match results[0].as_ref().unwrap() {
-                icrc37::icrc37_transfer_from::TransferFromResult::Ok(_) => assert!(false),
-                icrc37::icrc37_transfer_from::TransferFromResult::Err(_) => assert!(true),
-            }
-
-            // Verify the token is still owned by nft_owner1
-            let owner_of = icrc7_owner_of(
-                pic,
-                controller,
-                collection_canister_id,
-                &vec![token_id.clone()],
-            );
-
-            assert_eq!(
-                owner_of[0],
-                Some(Account {
-                    owner: nft_owner1,
-                    subaccount: None
-                })
-            );
-        }
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
-}
-
-#[test]
-fn test_icrc37_transfer_from_multiple_approvals_unauthorized() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-
-    let nft_owner3 = random_principal();
-    let nft_owner4 = random_principal();
-
-    // Mint a token and approve it for multiple accounts
-    let mint_return = mint_nft(
-        pic,
-        Account {
-            owner: nft_owner1,
-            subaccount: None,
-        },
-        controller,
-        collection_canister_id,
-        create_default_metadata(),
-    );
-
-    match mint_return {
-        Ok(token_id) => {
-            let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-            // Approve for nft_owner2
-            let approval_info_2 = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
-
-            // Approve for nft_owner3
-            let approval_info_3 = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner3,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
-
-            let approve_args = vec![
-                icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                    token_id: token_id.clone(),
-                    approval_info: approval_info_2.clone(),
-                },
-                icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                    token_id: token_id.clone(),
-                    approval_info: approval_info_3.clone(),
-                },
-            ];
-
-            let _ = icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args);
-
-            // Try to transfer using nft_owner4 (unauthorized)
-            let transfer_args = vec![icrc37::icrc37_transfer_from::TransferFromArg {
-                spender_subaccount: None,
-                from: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                to: Account {
-                    owner: nft_owner4,
-                    subaccount: None,
-                },
-                token_id: token_id.clone(),
-                memo: None,
-                created_at_time: Some(current_time),
-            }];
-
-            let transfer_response =
-                icrc37_transfer_from(pic, nft_owner4, collection_canister_id, &transfer_args);
-
-            assert!(transfer_response.is_ok());
-            let results = transfer_response.unwrap();
-            assert!(results[0].is_some());
-            match results[0].as_ref().unwrap() {
-                icrc37::icrc37_transfer_from::TransferFromResult::Ok(_) => assert!(false),
-                icrc37::icrc37_transfer_from::TransferFromResult::Err(_) => assert!(true),
-            }
-
-            // Verify the token is still owned by nft_owner1
-            let owner_of = icrc7_owner_of(
-                pic,
-                controller,
-                collection_canister_id,
-                &vec![token_id.clone()],
-            );
-
-            assert_eq!(
-                owner_of[0],
-                Some(Account {
-                    owner: nft_owner1,
-                    subaccount: None
-                })
-            );
-        }
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
-}
-
-#[test]
-fn test_icrc37_transfer_from_single_approval_authorized() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-
-    // Mint a token and approve it for nft_owner2
-    let mint_return = mint_nft(
-        pic,
-        Account {
-            owner: nft_owner1,
-            subaccount: None,
-        },
-        controller,
-        collection_canister_id,
-        create_default_metadata(),
-    );
-
-    match mint_return {
-        Ok(token_id) => {
-            let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-            // Approve for nft_owner2
-            let approval_info = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
-
-            let approve_args = vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                token_id: token_id.clone(),
-                approval_info: approval_info.clone(),
-            }];
-
-            let _ = icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args);
-
-            // Transfer using nft_owner2 (authorized)
-            let transfer_args = vec![icrc37::icrc37_transfer_from::TransferFromArg {
-                spender_subaccount: None,
-                from: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                to: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                token_id: token_id.clone(),
-                memo: None,
-                created_at_time: Some(current_time),
-            }];
-
-            let transfer_response =
-                icrc37_transfer_from(pic, nft_owner2, collection_canister_id, &transfer_args);
-
-            assert!(transfer_response.is_ok());
-            let results = transfer_response.unwrap();
-            assert!(results[0].is_some());
-            match results[0].as_ref().unwrap() {
-                icrc37::icrc37_transfer_from::TransferFromResult::Ok(_) => assert!(true),
-                icrc37::icrc37_transfer_from::TransferFromResult::Err(_) => assert!(false),
-            }
-
-            // Verify the token is now owned by nft_owner2
-            let owner_of = icrc7_owner_of(
-                pic,
-                controller,
-                collection_canister_id,
-                &vec![token_id.clone()],
-            );
-
-            assert_eq!(
-                owner_of[0],
-                Some(Account {
-                    owner: nft_owner2,
-                    subaccount: None
-                })
-            );
-        }
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
-}
-
-#[test]
-fn test_icrc37_transfer_from_multiple_approvals_authorized() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-
-    let nft_owner3 = random_principal();
-
-    // Mint a token and approve it for multiple accounts
-    let mint_return = mint_nft(
-        pic,
-        Account {
-            owner: nft_owner1,
-            subaccount: None,
-        },
-        controller,
-        collection_canister_id,
-        create_default_metadata(),
-    );
-
-    match mint_return {
-        Ok(token_id) => {
-            let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-            // Approve for nft_owner2
-            let approval_info_2 = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
-
-            // Approve for nft_owner3
-            let approval_info_3 = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner3,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
-
-            let approve_args = vec![
-                icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                    token_id: token_id.clone(),
-                    approval_info: approval_info_2.clone(),
-                },
-                icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                    token_id: token_id.clone(),
-                    approval_info: approval_info_3.clone(),
-                },
-            ];
-
-            let _ = icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args);
-
-            // Transfer using nft_owner2 (authorized)
-            let transfer_args = vec![icrc37::icrc37_transfer_from::TransferFromArg {
-                spender_subaccount: None,
-                from: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                to: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                token_id: token_id.clone(),
-                memo: None,
-                created_at_time: Some(current_time),
-            }];
-
-            let transfer_response =
-                icrc37_transfer_from(pic, nft_owner2, collection_canister_id, &transfer_args);
-
-            assert!(transfer_response.is_ok());
-            let results = transfer_response.unwrap();
-            assert!(results[0].is_some());
-            match results[0].as_ref().unwrap() {
-                icrc37::icrc37_transfer_from::TransferFromResult::Ok(_) => assert!(true),
-                icrc37::icrc37_transfer_from::TransferFromResult::Err(_) => assert!(false),
-            }
-
-            // Verify the token is now owned by nft_owner2
-            let owner_of = icrc7_owner_of(
-                pic,
-                controller,
-                collection_canister_id,
-                &vec![token_id.clone()],
-            );
-
-            assert_eq!(
-                owner_of[0],
-                Some(Account {
-                    owner: nft_owner2,
-                    subaccount: None
-                })
-            );
-        }
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
-}
-
-#[test]
 fn test_icrc37_transfer_from_multiple_approvals_sequential_transfers() {
     let mut test_env: TestEnv = default_test_setup();
     let TestEnv {
@@ -913,6 +88,57 @@ fn test_icrc37_transfer_from_multiple_approvals_sequential_transfers() {
 
             let _ = icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args);
 
+            // Try a transfer using nft_owner4, approved by no one (should fail)
+            let nft_owner4 = random_principal();
+            let transfer_args_0 = vec![icrc37::icrc37_transfer_from::TransferFromArg {
+                spender_subaccount: None,
+                from: Account {
+                    owner: nft_owner1,
+                    subaccount: None,
+                },
+                to: Account {
+                    owner: nft_owner4,
+                    subaccount: None,
+                },
+                token_id: token_id.clone(),
+                memo: None,
+                created_at_time: Some(current_time),
+            }];
+
+            let results_0 =
+                icrc37_transfer_from(pic, nft_owner4, collection_canister_id, &transfer_args_0)
+                    .expect("icrc37_transfer_from");
+            assert!(
+                matches!(
+                    results_0[0],
+                    Some(icrc37::icrc37_transfer_from::TransferFromResult::Err(
+                        icrc37::icrc37_transfer_from::TransferFromError::Unauthorized
+                    ))
+                ),
+                "{:?}",
+                results_0[0]
+            );
+
+            // Verify the token is still owned by nft_owner1
+            let owner_of_0 = icrc7_owner_of(
+                pic,
+                controller,
+                collection_canister_id,
+                &vec![token_id.clone()],
+            );
+
+            assert_eq!(
+                owner_of_0[0],
+                Some(Account {
+                    owner: nft_owner1,
+                    subaccount: None
+                })
+            );
+
+            // The two-spender approve and the attempt above made three of the
+            // five calls the token allows per 60 ms.
+            pic.advance_time(PAST_THE_RATE_WINDOW);
+
             // First transfer using nft_owner2 (authorized)
             let transfer_args_1 = vec![icrc37::icrc37_transfer_from::TransferFromArg {
                 spender_subaccount: None,
@@ -977,11 +203,16 @@ fn test_icrc37_transfer_from_multiple_approvals_sequential_transfers() {
 
             assert!(transfer_response_2.is_ok());
             let results_2 = transfer_response_2.unwrap();
-            assert!(results_2[0].is_some());
-            match results_2[0].as_ref().unwrap() {
-                icrc37::icrc37_transfer_from::TransferFromResult::Ok(_) => assert!(false),
-                icrc37::icrc37_transfer_from::TransferFromResult::Err(_) => assert!(true),
-            }
+            assert!(
+                matches!(
+                    results_2[0],
+                    Some(icrc37::icrc37_transfer_from::TransferFromResult::Err(
+                        icrc37::icrc37_transfer_from::TransferFromError::Unauthorized
+                    ))
+                ),
+                "{:?}",
+                results_2[0]
+            );
 
             // Verify the token is still owned by nft_owner2
             let owner_of_2 = icrc7_owner_of(
@@ -1006,19 +237,73 @@ fn test_icrc37_transfer_from_multiple_approvals_sequential_transfers() {
     }
 }
 
+/// The approvals given on `token_id`.
+fn token_approvals(
+    pic: &PocketIc,
+    caller: candid::Principal,
+    collection: candid::Principal,
+    token_id: &Nat,
+) -> core_nft_common::types::icrc37::icrc37_get_token_approvals::Response {
+    crate::client::pocket::unwrap_response(pic.query_call(
+        collection,
+        caller,
+        "icrc37_get_token_approvals",
+        Encode!(token_id, &(), &()).unwrap(),
+    ))
+}
+
+/// The collection approvals `holder` has given.
+fn collection_approvals(
+    pic: &PocketIc,
+    caller: candid::Principal,
+    collection: candid::Principal,
+    holder: candid::Principal,
+) -> core_nft_common::types::icrc37::icrc37_get_collection_approvals::Response {
+    crate::client::pocket::unwrap_response(pic.query_call(
+        collection,
+        caller,
+        "icrc37_get_collection_approvals",
+        Encode!(
+            &Account {
+                owner: holder,
+                subaccount: None,
+            },
+            &(),
+            &()
+        )
+        .unwrap(),
+    ))
+}
+
+/// Calls on one token id are limited to 5 per 60 ms, and so are collection
+/// approve and revoke calls, which all count against token id 0. Moving the
+/// clock this far after each call keeps a run of calls under the limit.
+const PAST_THE_RATE_WINDOW: Duration = Duration::from_millis(61);
+
 #[test]
-fn test_icrc37_revoke_token_approvals_max_limit() {
+fn test_icrc37_approval_and_revoke_limits() {
     let mut test_env: TestEnv = default_test_setup();
     let TestEnv {
         ref mut pic,
         collection_canister_id,
         controller,
         nft_owner1,
-        nft_owner2,
+        ..
     } = test_env;
 
-    // Mint a token
-    let mint_return = mint_nft(
+    assert_eq!(
+        icrc37_max_approvals_per_token_or_collection(pic, controller, collection_canister_id, &()),
+        Some(Nat::from(10u64))
+    );
+    assert_eq!(
+        icrc37_max_revoke_approvals(pic, controller, collection_canister_id, &()),
+        Some(Nat::from(10u64))
+    );
+    let max_approvals = 10;
+
+    // Token approvals: nft_owner1 approves spenders on its token up to the
+    // limit, then one more.
+    let token_id = mint_nft(
         pic,
         Account {
             owner: nft_owner1,
@@ -1027,422 +312,81 @@ fn test_icrc37_revoke_token_approvals_max_limit() {
         controller,
         collection_canister_id,
         create_default_metadata(),
-    );
+    )
+    .expect("mint");
 
-    match mint_return {
-        Ok(token_id) => {
-            // Get max approvals limit
-            let max_approvals = icrc37_max_approvals_per_token_or_collection(
-                pic,
-                controller,
-                collection_canister_id,
-                &(),
-            )
-            .unwrap_or(Nat::from(10u64))
-            .0
-            .try_into()
-            .unwrap_or(10);
-
-            println!("max_approvals: {:?}", max_approvals);
-
-            // First, try to approve up to the limit
-            for i in 0..max_approvals {
-                let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-                let spender = random_principal();
-                let approval_info = icrc37::ApprovalInfo {
-                    spender: Account {
-                        owner: spender,
-                        subaccount: None,
-                    },
-                    from_subaccount: None,
-                    expires_at: None,
-                    memo: None,
-                    created_at_time: current_time,
-                };
-
-                let approve_args = vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                    token_id: token_id.clone(),
-                    approval_info: approval_info.clone(),
-                }];
-
-                let approve_response =
-                    icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args);
-
-                println!("approve_response: {:?}", approve_response);
-                assert!(approve_response.is_ok());
-                let approve_results = approve_response.unwrap();
-                assert!(approve_results[0].is_some());
-                match approve_results[0].as_ref().unwrap() {
-                    icrc37::icrc37_approve_tokens::ApproveTokenResult::Ok(_) => assert!(true),
-                    icrc37::icrc37_approve_tokens::ApproveTokenResult::Err(_) => assert!(false),
-                }
-
-                pic.advance_time(Duration::from_millis(MINUTE_IN_MS));
-                tick_n_blocks(pic, 10);
-            }
-
-            let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-            // Then try to approve one more, which should fail
-            let spender = random_principal();
-            let approval_info = icrc37::ApprovalInfo {
+    for i in 0..=max_approvals {
+        let created_at_time = pic.get_time().as_nanos_since_unix_epoch();
+        let approve_args = vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
+            token_id: token_id.clone(),
+            approval_info: icrc37::ApprovalInfo {
                 spender: Account {
-                    owner: spender,
+                    owner: random_principal(),
                     subaccount: None,
                 },
                 from_subaccount: None,
                 expires_at: None,
                 memo: None,
-                created_at_time: current_time,
-            };
-
-            let approve_args = vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                token_id: token_id.clone(),
-                approval_info: approval_info.clone(),
-            }];
-
-            let approve_response =
-                icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args);
-            assert!(approve_response.is_ok());
-
-            let approve_results = approve_response.unwrap();
-            assert!(approve_results[0].is_some());
-            match approve_results[0].as_ref().unwrap() {
-                icrc37::icrc37_approve_tokens::ApproveTokenResult::Ok(_) => assert!(false),
-                icrc37::icrc37_approve_tokens::ApproveTokenResult::Err(_) => assert!(true),
-            }
-
-            // Now test revoking approvals
-            let max_revoke_approvals =
-                icrc37_max_revoke_approvals(pic, controller, collection_canister_id, &())
-                    .unwrap_or(Nat::from(10u64))
-                    .0
-                    .try_into()
-                    .unwrap_or(10);
-
-            // Get all current approvals
-            let approvals: core_nft_common::types::icrc37::icrc37_get_token_approvals::Response =
-                crate::client::pocket::unwrap_response(pic.query_call(
-                    collection_canister_id,
-                    controller,
-                    "icrc37_get_token_approvals",
-                    Encode!(&token_id.clone(), &(), &()).unwrap(),
-                ));
-
-            assert_eq!(approvals.len(), max_approvals);
-
-            // Try to revoke approvals one by one
-            for approval in approvals.iter().take(max_revoke_approvals) {
-                let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-                let revoke_args = vec![
-                    icrc37::icrc37_revoke_token_approvals::RevokeTokenApprovalArg {
-                        spender: Some(approval.approval_info.spender.clone()),
-                        from_subaccount: None,
-                        token_id: token_id.clone(),
-                        memo: None,
-                        created_at_time: Some(current_time),
-                    },
-                ];
-
-                let revoke_response = icrc37_revoke_token_approvals(
-                    pic,
-                    nft_owner1,
-                    collection_canister_id,
-                    &revoke_args,
-                );
-
-                assert!(revoke_response.is_ok());
-                let results = revoke_response.unwrap();
-                assert_eq!(results.len(), 1);
-                assert!(results[0].is_some());
-                match results[0].as_ref().unwrap() {
-                    icrc37::icrc37_revoke_token_approvals::RevokeTokenApprovalResponse::Ok(_) => {
-                        assert!(true)
-                    }
-                    icrc37::icrc37_revoke_token_approvals::RevokeTokenApprovalResponse::Err(_) => {
-                        assert!(false)
-                    }
-                }
-
-                pic.advance_time(Duration::from_millis(MINUTE_IN_MS));
-                tick_n_blocks(pic, 10);
-            }
-
-            // Try to revoke one more approval, which should fail
-            let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-            let remaining_approvals: core_nft_common::types::icrc37::icrc37_get_token_approvals::Response =
-                crate::client::pocket::unwrap_response(pic.query_call(
-                    collection_canister_id,
-                    controller,
-                    "icrc37_get_token_approvals",
-                    Encode!(&token_id.clone(), &(), &()).unwrap(),
-                ));
-
-            if let Some(approval) = remaining_approvals.first() {
-                let revoke_args = vec![
-                    icrc37::icrc37_revoke_token_approvals::RevokeTokenApprovalArg {
-                        spender: Some(approval.approval_info.spender.clone()),
-                        from_subaccount: None,
-                        token_id: token_id.clone(),
-                        memo: None,
-                        created_at_time: Some(current_time),
-                    },
-                ];
-
-                let revoke_response = icrc37_revoke_token_approvals(
-                    pic,
-                    nft_owner1,
-                    collection_canister_id,
-                    &revoke_args,
-                );
-
-                assert!(revoke_response.is_err());
-            }
-        }
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
-}
-
-#[test]
-fn test_icrc37_revoke_collection_approvals_max_limit() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-
-    let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-    let mint_return = mint_nft(
-        pic,
-        Account {
-            owner: controller,
-            subaccount: None,
-        },
-        controller,
-        collection_canister_id,
-        create_default_metadata(),
-    );
-
-    match mint_return {
-        Ok(_) => {}
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
-
-    // Get max approvals limit
-    let max_approvals =
-        icrc37_max_approvals_per_token_or_collection(pic, controller, collection_canister_id, &())
-            .unwrap_or(Nat::from(10u64))
-            .0
-            .try_into()
-            .unwrap_or(10);
-
-    // First, try to approve up to the limit
-    for i in 0..max_approvals {
-        let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-        let spender = random_principal();
-
-        let approval_info = icrc37::ApprovalInfo {
-            spender: Account {
-                owner: spender,
-                subaccount: None,
+                created_at_time,
             },
-            from_subaccount: None,
-            expires_at: None,
-            memo: None,
-            created_at_time: current_time,
-        };
-
-        let approve_args = vec![icrc37::icrc37_approve_collection::ApproveCollectionArg {
-            approval_info: approval_info.clone(),
         }];
 
-        let approve_response =
-            icrc37_approve_collection(pic, controller, collection_canister_id, &approve_args);
+        let approve_results =
+            icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args)
+                .expect("icrc37_approve_tokens");
+        pic.advance_time(PAST_THE_RATE_WINDOW);
 
-        println!("approve_response: {:?}", approve_response);
-
-        assert!(approve_response.is_ok());
-
-        let approve_results = approve_response.unwrap();
-        assert!(approve_results[0].is_some());
-        match approve_results[0].as_ref().unwrap() {
-            icrc37::icrc37_approve_collection::ApproveCollectionResult::Ok(_) => assert!(true),
-            icrc37::icrc37_approve_collection::ApproveCollectionResult::Err(_) => assert!(false),
+        match approve_results[0].as_ref().expect("one result") {
+            ApproveTokenResult::Ok(_) => {
+                assert!(i < max_approvals, "the approval past the limit was accepted")
+            }
+            ApproveTokenResult::Err(error) => {
+                assert_eq!(i, max_approvals, "approval {} was refused: {:?}", i, error);
+                assert!(
+                    format!("{:?}", error).contains("Maximum approvals per token exceeded"),
+                    "{:?}",
+                    error
+                );
+            }
         }
-
-        pic.advance_time(Duration::from_millis(MINUTE_IN_MS));
-        tick_n_blocks(pic, 10);
     }
 
-    // Then try to approve one more, which should fail
-    let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-    let spender = random_principal();
-
-    let approval_info = icrc37::ApprovalInfo {
-        spender: Account {
-            owner: spender,
-            subaccount: None,
-        },
-        from_subaccount: None,
-        expires_at: None,
-        memo: None,
-        created_at_time: current_time,
-    };
-
-    let approve_args = vec![icrc37::icrc37_approve_collection::ApproveCollectionArg {
-        approval_info: approval_info.clone(),
-    }];
-
-    let approve_response =
-        icrc37_approve_collection(pic, controller, collection_canister_id, &approve_args);
-    assert!(approve_response.is_ok());
-    println!("approve_response: {:?}", approve_response);
-
-    let approve_results = approve_response.unwrap();
-    assert!(approve_results[0].is_some());
-    match approve_results[0].as_ref().unwrap() {
-        icrc37::icrc37_approve_collection::ApproveCollectionResult::Ok(_) => assert!(false),
-        icrc37::icrc37_approve_collection::ApproveCollectionResult::Err(_) => assert!(true),
-    }
-    // Now test revoking approvals
-    let max_revoke_approvals =
-        icrc37_max_revoke_approvals(pic, controller, collection_canister_id, &())
-            .unwrap_or(Nat::from(10u64))
-            .0
-            .try_into()
-            .unwrap_or(10);
-
-    // Get all current approvals
-    let approvals: core_nft_common::types::icrc37::icrc37_get_collection_approvals::Response =
-        crate::client::pocket::unwrap_response(
-            pic.query_call(
-                collection_canister_id,
-                controller,
-                "icrc37_get_collection_approvals",
-                Encode!(
-                    &Account {
-                        owner: controller,
-                        subaccount: None,
-                    },
-                    &(),
-                    &()
-                )
-                .unwrap(),
-            ),
-        );
-    println!("approvals: {:?}", approvals);
+    let approvals = token_approvals(pic, controller, collection_canister_id, &token_id);
     assert_eq!(approvals.len(), max_approvals);
 
-    // Try to revoke approvals one by one
-    for approval in approvals.iter().take(max_revoke_approvals) {
-        let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
+    for approval in approvals.iter() {
+        let created_at_time = pic.get_time().as_nanos_since_unix_epoch();
         let revoke_args = vec![
-            icrc37::icrc37_revoke_collection_approvals::RevokeCollectionApprovalArg {
+            icrc37::icrc37_revoke_token_approvals::RevokeTokenApprovalArg {
                 spender: Some(approval.approval_info.spender.clone()),
                 from_subaccount: None,
+                token_id: token_id.clone(),
                 memo: None,
-                created_at_time: Some(current_time),
+                created_at_time: Some(created_at_time),
             },
         ];
 
-        let revoke_response = icrc37_revoke_collection_approvals(
-            pic,
-            controller,
-            collection_canister_id,
-            &revoke_args,
-        );
+        let results =
+            icrc37_revoke_token_approvals(pic, nft_owner1, collection_canister_id, &revoke_args)
+                .expect("icrc37_revoke_token_approvals");
+        pic.advance_time(PAST_THE_RATE_WINDOW);
 
-        assert!(revoke_response.is_ok());
-        let results = revoke_response.unwrap();
         assert_eq!(results.len(), 1);
-        assert!(results[0].is_some());
-        match results[0].as_ref().unwrap() {
-            icrc37::icrc37_revoke_collection_approvals::RevokeCollectionApprovalResult::Ok(_) => {
-                assert!(true)
-            }
-            icrc37::icrc37_revoke_collection_approvals::RevokeCollectionApprovalResult::Err(_) => {
-                assert!(false)
-            }
-        }
-
-        pic.advance_time(Duration::from_millis(MINUTE_IN_MS));
-        tick_n_blocks(pic, 10);
-    }
-
-    // Try to revoke one more approval, which should fail
-    let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-    let remaining_approvals: core_nft_common::types::icrc37::icrc37_get_collection_approvals::Response =
-        crate::client::pocket::unwrap_response(
-            pic.query_call(
-                collection_canister_id,
-                controller,
-                "icrc37_get_collection_approvals",
-                Encode!(
-                    &Account {
-                        owner: controller,
-                        subaccount: None,
-                    },
-                    &(),
-                    &()
-                )
-                .unwrap(),
+        assert!(
+            matches!(
+                results[0],
+                Some(icrc37::icrc37_revoke_token_approvals::RevokeTokenApprovalResponse::Ok(_))
             ),
+            "{:?}",
+            results[0]
         );
-
-    println!("remaining_approvals: {:?}", remaining_approvals);
-
-    if let Some(approval) = remaining_approvals.first() {
-        let revoke_args = vec![
-            icrc37::icrc37_revoke_collection_approvals::RevokeCollectionApprovalArg {
-                spender: Some(approval.approval_info.spender.clone()),
-                from_subaccount: None,
-                memo: None,
-                created_at_time: Some(current_time),
-            },
-        ];
-
-        let revoke_response = icrc37_revoke_collection_approvals(
-            pic,
-            controller,
-            collection_canister_id,
-            &revoke_args,
-        );
-
-        println!("revoke_response: {:?}", revoke_response);
-
-        assert!(revoke_response.is_err());
     }
-}
 
-#[test]
-fn test_icrc37_revoke_collection_approvals_within_limit() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
+    assert!(token_approvals(pic, controller, collection_canister_id, &token_id).is_empty());
 
-    let mint_return = mint_nft(
+    // Collection approvals: the controller, holding a token of its own,
+    // approves spenders up to the limit, then one more.
+    mint_nft(
         pic,
         Account {
             owner: controller,
@@ -1451,138 +395,79 @@ fn test_icrc37_revoke_collection_approvals_within_limit() {
         controller,
         collection_canister_id,
         create_default_metadata(),
-    );
+    )
+    .expect("mint");
 
-    match mint_return {
-        Ok(_) => {}
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
-
-    // Get max revoke approvals limit
-    let max_revoke_approvals =
-        icrc37_max_revoke_approvals(pic, controller, collection_canister_id, &())
-            .unwrap_or(Nat::from(10u64))
-            .0
-            .try_into()
-            .unwrap_or(10);
-
-    // Create approvals up to max_revoke_approvals
-    for i in 0..max_revoke_approvals {
-        let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-        let spender = random_principal();
-        let approval_info = icrc37::ApprovalInfo {
-            spender: Account {
-                owner: spender,
-                subaccount: None,
-            },
-            from_subaccount: None,
-            expires_at: None,
-            memo: None,
-            created_at_time: current_time,
-        };
-
+    for i in 0..=max_approvals {
+        let created_at_time = pic.get_time().as_nanos_since_unix_epoch();
         let approve_args = vec![icrc37::icrc37_approve_collection::ApproveCollectionArg {
-            approval_info: approval_info.clone(),
+            approval_info: icrc37::ApprovalInfo {
+                spender: Account {
+                    owner: random_principal(),
+                    subaccount: None,
+                },
+                from_subaccount: None,
+                expires_at: None,
+                memo: None,
+                created_at_time,
+            },
         }];
 
-        let approve_response =
-            icrc37_approve_collection(pic, controller, collection_canister_id, &approve_args);
+        let approve_results =
+            icrc37_approve_collection(pic, controller, collection_canister_id, &approve_args)
+                .expect("icrc37_approve_collection");
+        pic.advance_time(PAST_THE_RATE_WINDOW);
 
-        println!("approve_response: {:?}", approve_response);
-        assert!(approve_response.is_ok());
-        let results = approve_response.unwrap();
-        assert!(results[0].is_some());
-        match results[0].as_ref().unwrap() {
-            icrc37::icrc37_approve_collection::ApproveCollectionResult::Ok(_) => assert!(true),
-            icrc37::icrc37_approve_collection::ApproveCollectionResult::Err(_) => assert!(false),
+        match approve_results[0].as_ref().expect("one result") {
+            icrc37::icrc37_approve_collection::ApproveCollectionResult::Ok(_) => {
+                assert!(i < max_approvals, "the approval past the limit was accepted")
+            }
+            icrc37::icrc37_approve_collection::ApproveCollectionResult::Err(error) => {
+                assert_eq!(i, max_approvals, "approval {} was refused: {:?}", i, error);
+                assert!(
+                    format!("{:?}", error).contains("Maximum approvals per collection exceeded"),
+                    "{:?}",
+                    error
+                );
+            }
         }
-
-        pic.advance_time(Duration::from_millis(MINUTE_IN_MS));
-        tick_n_blocks(pic, 10);
     }
 
-    // Get all current approvals
-    let approvals: core_nft_common::types::icrc37::icrc37_get_collection_approvals::Response =
-        crate::client::pocket::unwrap_response(
-            pic.query_call(
-                collection_canister_id,
-                controller,
-                "icrc37_get_collection_approvals",
-                Encode!(
-                    &Account {
-                        owner: controller,
-                        subaccount: None,
-                    },
-                    &(),
-                    &()
-                )
-                .unwrap(),
-            ),
-        );
+    let approvals = collection_approvals(pic, controller, collection_canister_id, controller);
+    assert_eq!(approvals.len(), max_approvals);
 
-    assert_eq!(approvals.len(), max_revoke_approvals);
-
-    // Try to revoke approvals one by one
-    for approval in approvals {
-        let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
+    for approval in approvals.iter() {
+        let created_at_time = pic.get_time().as_nanos_since_unix_epoch();
         let revoke_args = vec![
             icrc37::icrc37_revoke_collection_approvals::RevokeCollectionApprovalArg {
                 spender: Some(approval.approval_info.spender.clone()),
                 from_subaccount: None,
                 memo: None,
-                created_at_time: Some(current_time),
+                created_at_time: Some(created_at_time),
             },
         ];
 
-        let revoke_response = icrc37_revoke_collection_approvals(
+        let results = icrc37_revoke_collection_approvals(
             pic,
             controller,
             collection_canister_id,
             &revoke_args,
-        );
+        )
+        .expect("icrc37_revoke_collection_approvals");
+        pic.advance_time(PAST_THE_RATE_WINDOW);
 
-        assert!(revoke_response.is_ok());
-        let results = revoke_response.unwrap();
         assert_eq!(results.len(), 1);
-        assert!(results[0].is_some());
-        match results[0].as_ref().unwrap() {
-            icrc37::icrc37_revoke_collection_approvals::RevokeCollectionApprovalResult::Ok(_) => {
-                assert!(true)
-            }
-            icrc37::icrc37_revoke_collection_approvals::RevokeCollectionApprovalResult::Err(_) => {
-                assert!(false)
-            }
-        }
-
-        pic.advance_time(Duration::from_millis(MINUTE_IN_MS));
-        tick_n_blocks(pic, 10);
+        assert!(
+            matches!(
+                results[0],
+                Some(icrc37::icrc37_revoke_collection_approvals::RevokeCollectionApprovalResult::Ok(_))
+            ),
+            "{:?}",
+            results[0]
+        );
     }
 
-    // Verify all approvals have been revoked
-    let remaining_approvals: core_nft_common::types::icrc37::icrc37_get_collection_approvals::Response =
-        crate::client::pocket::unwrap_response(
-            pic.query_call(
-                collection_canister_id,
-                controller,
-                "icrc37_get_collection_approvals",
-                Encode!(
-                    &Account {
-                        owner: controller,
-                        subaccount: None,
-                    },
-                    &(),
-                    &()
-                )
-                .unwrap(),
-            ),
-        );
-
-    assert!(remaining_approvals.is_empty());
+    assert!(collection_approvals(pic, controller, collection_canister_id, controller).is_empty());
 }
 
 #[test]
@@ -1713,212 +598,61 @@ fn test_icrc37_approve_collection_with_nft() {
     }
 }
 
-#[test]
-fn test_icrc37_approvals_reset_after_transfer_as_owner() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-
-    let nft_owner3 = random_principal();
-
-    println!("nft_owner1: {:?}", nft_owner1);
-
-    // Mint a token for nft_owner1
-    let mint_return = mint_nft(
-        pic,
-        Account {
-            owner: nft_owner1,
+/// `holder` approves `spender` for `token_id` and for its whole collection.
+fn approve_token_and_collection(
+    pic: &mut PocketIc,
+    collection: candid::Principal,
+    holder: candid::Principal,
+    spender: candid::Principal,
+    token_id: &Nat,
+) {
+    let created_at_time = pic.get_time().as_nanos_since_unix_epoch();
+    let approval_info = icrc37::ApprovalInfo {
+        spender: Account {
+            owner: spender,
             subaccount: None,
         },
-        controller,
-        collection_canister_id,
-        create_default_metadata(),
+        from_subaccount: None,
+        expires_at: None,
+        memo: None,
+        created_at_time,
+    };
+
+    let token_approved = icrc37_approve_tokens(
+        pic,
+        holder,
+        collection,
+        &vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
+            token_id: token_id.clone(),
+            approval_info: approval_info.clone(),
+        }],
+    )
+    .expect("approve the token");
+    assert!(
+        matches!(token_approved[0], Some(ApproveTokenResult::Ok(_))),
+        "{:?}",
+        token_approved[0]
     );
 
-    pic.advance_time(Duration::from_secs(1));
-    tick_n_blocks(pic, 5);
-
-    println!("mint_return: {:?}", mint_return);
-
-    match mint_return {
-        Ok(token_id) => {
-            let current_time = pic.get_time().as_nanos_since_unix_epoch();
-
-            // Approve token for nft_owner2
-            let token_approval_info = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
-
-            let token_approve_args = vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                token_id: token_id.clone(),
-                approval_info: token_approval_info.clone(),
-            }];
-
-            println!("token_approve_args: {:?}", token_approve_args);
-
-            let token_approve_response =
-                icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &token_approve_args);
-            assert!(token_approve_response.is_ok());
-
-            println!("token_approve_response: {:?}", token_approve_response);
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // Approve collection for nft_owner2
-            let collection_approval_info = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
-
-            let collection_approve_args =
-                vec![icrc37::icrc37_approve_collection::ApproveCollectionArg {
-                    approval_info: collection_approval_info.clone(),
-                }];
-
-            let collection_approve_response = icrc37_approve_collection(
-                pic,
-                nft_owner1,
-                collection_canister_id,
-                &collection_approve_args,
-            );
-            assert!(collection_approve_response.is_ok());
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // First transfer using nft_owner2 (authorized)
-            let transfer_args_1 = vec![icrc37::icrc37_transfer_from::TransferFromArg {
-                spender_subaccount: None,
-                from: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                to: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                token_id: token_id.clone(),
-                memo: None,
-                created_at_time: Some(current_time),
-            }];
-
-            let transfer_response_1 =
-                icrc37_transfer_from(pic, nft_owner2, collection_canister_id, &transfer_args_1);
-            println!("transfer_response_1: {:?}", transfer_response_1);
-            assert!(transfer_response_1.is_ok());
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // Verify the token is now owned by nft_owner2
-            let owner_of_1 = icrc7_owner_of(
-                pic,
-                controller,
-                collection_canister_id,
-                &vec![token_id.clone()],
-            );
-
-            assert_eq!(
-                owner_of_1[0],
-                Some(Account {
-                    owner: nft_owner2,
-                    subaccount: None
-                })
-            );
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // Try second transfer using nft_owner2 (should succeed as nft_owner2 is now the owner)
-            let transfer_args_2 = vec![icrc37::icrc37_transfer_from::TransferFromArg {
-                spender_subaccount: None,
-                from: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                to: Account {
-                    owner: nft_owner3,
-                    subaccount: None,
-                },
-                token_id: token_id.clone(),
-                memo: None,
-                created_at_time: Some(current_time),
-            }];
-
-            let transfer_response_2 =
-                icrc37_transfer_from(pic, nft_owner2, collection_canister_id, &transfer_args_2);
-            assert!(transfer_response_2.is_ok());
-            let results = transfer_response_2.unwrap();
-            assert!(results[0].is_some());
-            match results[0].as_ref().unwrap() {
-                icrc37::icrc37_transfer_from::TransferFromResult::Ok(_) => assert!(true),
-                icrc37::icrc37_transfer_from::TransferFromResult::Err(_) => assert!(false),
-            }
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // Verify the token is now owned by nft_owner3
-            let owner_of_2 = icrc7_owner_of(
-                pic,
-                controller,
-                collection_canister_id,
-                &vec![token_id.clone()],
-            );
-
-            assert_eq!(
-                owner_of_2[0],
-                Some(Account {
-                    owner: nft_owner3,
-                    subaccount: None
-                })
-            );
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // Verify token approvals are reset
-            let token_approvals: core_nft_common::types::icrc37::icrc37_get_token_approvals::Response =
-                crate::client::pocket::unwrap_response(pic.query_call(
-                    collection_canister_id,
-                    controller,
-                    "icrc37_get_token_approvals",
-                    Encode!(&token_id.clone(), &(), &()).unwrap(),
-                ));
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            assert!(token_approvals.is_empty());
-        }
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
+    let collection_approved = icrc37_approve_collection(
+        pic,
+        holder,
+        collection,
+        &vec![icrc37::icrc37_approve_collection::ApproveCollectionArg { approval_info }],
+    )
+    .expect("approve the collection");
+    assert!(
+        matches!(
+            collection_approved[0],
+            Some(icrc37::icrc37_approve_collection::ApproveCollectionResult::Ok(_))
+        ),
+        "{:?}",
+        collection_approved[0]
+    );
 }
 
 #[test]
-fn test_icrc37_approvals_reset_after_transfer_with_approvals() {
+fn test_icrc37_approvals_reset_after_transfer() {
     let mut test_env: TestEnv = default_test_setup();
     let TestEnv {
         ref mut pic,
@@ -1928,11 +662,12 @@ fn test_icrc37_approvals_reset_after_transfer_with_approvals() {
         nft_owner2,
     } = test_env;
 
-    let nft_owner3 = random_principal();
-    let nft_owner4 = random_principal();
+    // A collection approval goes only when its holder has no token left, so
+    // each section has a holder of its own, owning that one token.
 
-    // Mint a token for nft_owner1
-    let mint_return = mint_nft(
+    // The spender takes the token, then moves it on as its owner.
+    let nft_owner3 = random_principal();
+    let token_id = mint_nft(
         pic,
         Account {
             owner: nft_owner1,
@@ -1941,195 +676,91 @@ fn test_icrc37_approvals_reset_after_transfer_with_approvals() {
         controller,
         collection_canister_id,
         create_default_metadata(),
+    )
+    .expect("mint");
+    approve_token_and_collection(pic, collection_canister_id, nft_owner1, nft_owner2, &token_id);
+
+    let taken = transfer_from(pic, collection_canister_id, nft_owner2, nft_owner1, nft_owner2, &token_id);
+    assert!(
+        matches!(taken, icrc37::icrc37_transfer_from::TransferFromResult::Ok(_)),
+        "{:?}",
+        taken
+    );
+    assert_eq!(
+        icrc7_owner_of(pic, controller, collection_canister_id, &vec![token_id.clone()])[0],
+        Some(Account {
+            owner: nft_owner2,
+            subaccount: None
+        })
     );
 
-    pic.advance_time(Duration::from_secs(1));
-    tick_n_blocks(pic, 5);
+    let moved = transfer_from(pic, collection_canister_id, nft_owner2, nft_owner2, nft_owner3, &token_id);
+    assert!(
+        matches!(moved, icrc37::icrc37_transfer_from::TransferFromResult::Ok(_)),
+        "{:?}",
+        moved
+    );
+    assert_eq!(
+        icrc7_owner_of(pic, controller, collection_canister_id, &vec![token_id.clone()])[0],
+        Some(Account {
+            owner: nft_owner3,
+            subaccount: None
+        })
+    );
+    assert!(token_approvals(pic, controller, collection_canister_id, &token_id).is_empty());
 
-    match mint_return {
-        Ok(token_id) => {
-            let current_time = pic.get_time().as_nanos_since_unix_epoch();
+    // The spender moves the token to a third account, and its approvals do
+    // not follow the token there.
+    let holder = random_principal();
+    let new_owner = random_principal();
+    let nft_owner4 = random_principal();
+    let token_id = mint_nft(
+        pic,
+        Account {
+            owner: holder,
+            subaccount: None,
+        },
+        controller,
+        collection_canister_id,
+        create_default_metadata(),
+    )
+    .expect("mint");
+    approve_token_and_collection(pic, collection_canister_id, holder, nft_owner2, &token_id);
 
-            // Approve token for nft_owner2
-            let token_approval_info = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
+    let moved = transfer_from(pic, collection_canister_id, nft_owner2, holder, new_owner, &token_id);
+    assert!(
+        matches!(moved, icrc37::icrc37_transfer_from::TransferFromResult::Ok(_)),
+        "{:?}",
+        moved
+    );
+    assert_eq!(
+        icrc7_owner_of(pic, controller, collection_canister_id, &vec![token_id.clone()])[0],
+        Some(Account {
+            owner: new_owner,
+            subaccount: None
+        })
+    );
 
-            let token_approve_args = vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
-                token_id: token_id.clone(),
-                approval_info: token_approval_info.clone(),
-            }];
-
-            let token_approve_response =
-                icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &token_approve_args);
-            assert!(token_approve_response.is_ok());
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // Approve collection for nft_owner2
-            let collection_approval_info = icrc37::ApprovalInfo {
-                spender: Account {
-                    owner: nft_owner2,
-                    subaccount: None,
-                },
-                from_subaccount: None,
-                expires_at: None,
-                memo: None,
-                created_at_time: current_time,
-            };
-
-            let collection_approve_args =
-                vec![icrc37::icrc37_approve_collection::ApproveCollectionArg {
-                    approval_info: collection_approval_info.clone(),
-                }];
-
-            let collection_approve_response = icrc37_approve_collection(
-                pic,
-                nft_owner1,
-                collection_canister_id,
-                &collection_approve_args,
-            );
-            assert!(collection_approve_response.is_ok());
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // First transfer using nft_owner2 (authorized)
-            let transfer_args_1 = vec![icrc37::icrc37_transfer_from::TransferFromArg {
-                spender_subaccount: None,
-                from: Account {
-                    owner: nft_owner1,
-                    subaccount: None,
-                },
-                to: Account {
-                    owner: nft_owner3,
-                    subaccount: None,
-                },
-                token_id: token_id.clone(),
-                memo: None,
-                created_at_time: Some(current_time),
-            }];
-
-            let transfer_response_1 =
-                icrc37_transfer_from(pic, nft_owner2, collection_canister_id, &transfer_args_1);
-            assert!(transfer_response_1.is_ok());
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // Verify the token is now owned by nft_owner3
-            let owner_of_1 = icrc7_owner_of(
-                pic,
-                controller,
-                collection_canister_id,
-                &vec![token_id.clone()],
-            );
-
-            assert_eq!(
-                owner_of_1[0],
-                Some(Account {
-                    owner: nft_owner3,
-                    subaccount: None
-                })
-            );
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // Try second transfer using nft_owner2 (should fail as approvals should be reset)
-            let transfer_args_2 = vec![icrc37::icrc37_transfer_from::TransferFromArg {
-                spender_subaccount: None,
-                from: Account {
-                    owner: nft_owner3,
-                    subaccount: None,
-                },
-                to: Account {
-                    owner: nft_owner4,
-                    subaccount: None,
-                },
-                token_id: token_id.clone(),
-                memo: None,
-                created_at_time: Some(current_time),
-            }];
-
-            let transfer_response_2 =
-                icrc37_transfer_from(pic, nft_owner2, collection_canister_id, &transfer_args_2);
-            assert!(transfer_response_2.is_ok());
-            let results = transfer_response_2.unwrap();
-            assert!(results[0].is_some());
-            match results[0].as_ref().unwrap() {
-                icrc37::icrc37_transfer_from::TransferFromResult::Ok(_) => assert!(false),
-                icrc37::icrc37_transfer_from::TransferFromResult::Err(_) => assert!(true),
-            }
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // Verify the token is still owned by nft_owner3
-            let owner_of_2 = icrc7_owner_of(
-                pic,
-                controller,
-                collection_canister_id,
-                &vec![token_id.clone()],
-            );
-
-            assert_eq!(
-                owner_of_2[0],
-                Some(Account {
-                    owner: nft_owner3,
-                    subaccount: None
-                })
-            );
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // Verify token approvals are reset
-            let token_approvals: core_nft_common::types::icrc37::icrc37_get_token_approvals::Response =
-                crate::client::pocket::unwrap_response(pic.query_call(
-                    collection_canister_id,
-                    controller,
-                    "icrc37_get_token_approvals",
-                    Encode!(&token_id.clone(), &(), &()).unwrap(),
-                ));
-            assert!(token_approvals.is_empty());
-
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            // Verify collection approvals are reset
-            let collection_approvals: core_nft_common::types::icrc37::icrc37_get_collection_approvals::Response =
-            crate::client::pocket::unwrap_response(pic.query_call(
-                collection_canister_id,
-                controller,
-                "icrc37_get_collection_approvals",
-                Encode!(
-                    &Account {
-                        owner: nft_owner1,
-                        subaccount: None,
-                    },
-                    &(),
-                    &()
-                ).unwrap(),
-            ));
-            pic.advance_time(Duration::from_secs(1));
-            tick_n_blocks(pic, 5);
-
-            assert!(collection_approvals.is_empty());
-        }
-        Err(e) => {
-            println!("Error minting NFT: {:?}", e);
-            assert!(false);
-        }
-    }
+    let refused = transfer_from(pic, collection_canister_id, nft_owner2, new_owner, nft_owner4, &token_id);
+    assert!(
+        matches!(
+            refused,
+            icrc37::icrc37_transfer_from::TransferFromResult::Err(
+                icrc37::icrc37_transfer_from::TransferFromError::Unauthorized
+            )
+        ),
+        "{:?}",
+        refused
+    );
+    assert_eq!(
+        icrc7_owner_of(pic, controller, collection_canister_id, &vec![token_id.clone()])[0],
+        Some(Account {
+            owner: new_owner,
+            subaccount: None
+        })
+    );
+    assert!(token_approvals(pic, controller, collection_canister_id, &token_id).is_empty());
+    assert!(collection_approvals(pic, controller, collection_canister_id, holder).is_empty());
 }
 
 #[test]
@@ -2156,8 +787,6 @@ fn test_icrc37_approve_and_revoke_before_transfer() {
         create_default_metadata(),
     );
 
-    tick_n_blocks(pic, 5);
-
     match mint_return {
         Ok(token_id) => {
             let current_time = pic.get_time().as_nanos_since_unix_epoch();
@@ -2180,10 +809,18 @@ fn test_icrc37_approve_and_revoke_before_transfer() {
 
             let approve_response =
                 icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args);
-            assert!(approve_response.is_ok());
-
-            tick_n_blocks(pic, 5);
             println!("approve_response: {:?}", approve_response);
+            assert!(matches!(
+                approve_response.expect("icrc37_approve_tokens")[0],
+                Some(ApproveTokenResult::Ok(_))
+            ));
+            assert!(is_approved(
+                pic,
+                controller,
+                collection_canister_id,
+                nft_owner2,
+                &token_id
+            ));
 
             let revoke_args = vec![
                 icrc37::icrc37_revoke_token_approvals::RevokeTokenApprovalArg {
@@ -2204,10 +841,18 @@ fn test_icrc37_approve_and_revoke_before_transfer() {
                 collection_canister_id,
                 &revoke_args,
             );
-            assert!(revoke_response.is_ok());
-
             println!("revoke_response: {:?}", revoke_response);
-            tick_n_blocks(pic, 5);
+            assert!(matches!(
+                revoke_response.expect("icrc37_revoke_token_approvals")[0],
+                Some(icrc37::icrc37_revoke_token_approvals::RevokeTokenApprovalResponse::Ok(_))
+            ));
+            assert!(!is_approved(
+                pic,
+                controller,
+                collection_canister_id,
+                nft_owner2,
+                &token_id
+            ));
 
             let transfer_args = vec![icrc37::icrc37_transfer_from::TransferFromArg {
                 spender_subaccount: None,
@@ -2229,11 +874,12 @@ fn test_icrc37_approve_and_revoke_before_transfer() {
             assert!(transfer_response.is_ok());
             println!("transfer_response: {:?}", transfer_response);
             let results = transfer_response.unwrap();
-            assert!(results[0].is_some());
-            match results[0].as_ref().unwrap() {
-                icrc37::icrc37_transfer_from::TransferFromResult::Ok(_) => assert!(false),
-                icrc37::icrc37_transfer_from::TransferFromResult::Err(_) => assert!(true),
-            }
+            assert!(matches!(
+                results[0],
+                Some(icrc37::icrc37_transfer_from::TransferFromResult::Err(
+                    icrc37::icrc37_transfer_from::TransferFromError::Unauthorized
+                ))
+            ));
 
             // Verify the token is still owned by nft_owner1
             let owner_of = icrc7_owner_of(
@@ -2305,11 +951,13 @@ fn test_icrc37_approve_with_expiration() {
 
             let approve_response =
                 icrc37_approve_tokens(pic, nft_owner1, collection_canister_id, &approve_args);
-            assert!(approve_response.is_ok());
+            assert!(matches!(
+                approve_response.expect("icrc37_approve_tokens")[0],
+                Some(ApproveTokenResult::Ok(_))
+            ));
 
             // Advance time by 2 minutes
             pic.advance_time(Duration::from_millis(MINUTE_IN_MS * 2));
-            tick_n_blocks(pic, 10);
 
             // Try to transfer using nft_owner2 (should fail as approval has expired)
             let transfer_args = vec![icrc37::icrc37_transfer_from::TransferFromArg {
@@ -2324,18 +972,24 @@ fn test_icrc37_approve_with_expiration() {
                 },
                 token_id: token_id.clone(),
                 memo: None,
-                created_at_time: Some(current_time),
+                // A time from before the advance would be refused as too old.
+                created_at_time: Some(pic.get_time().as_nanos_since_unix_epoch()),
             }];
 
             let transfer_response =
                 icrc37_transfer_from(pic, nft_owner2, collection_canister_id, &transfer_args);
             assert!(transfer_response.is_ok());
             let results = transfer_response.unwrap();
-            assert!(results[0].is_some());
-            match results[0].as_ref().unwrap() {
-                icrc37::icrc37_transfer_from::TransferFromResult::Ok(_) => assert!(false),
-                icrc37::icrc37_transfer_from::TransferFromResult::Err(_) => assert!(true),
-            }
+            assert!(
+                matches!(
+                    results[0],
+                    Some(icrc37::icrc37_transfer_from::TransferFromResult::Err(
+                        icrc37::icrc37_transfer_from::TransferFromError::Unauthorized
+                    ))
+                ),
+                "{:?}",
+                results[0]
+            );
 
             // Verify the token is still owned by nft_owner1
             let owner_of = icrc7_owner_of(
@@ -2823,7 +1477,6 @@ fn test_icrc37_approve_tokens_sliding_window_rate_limit() {
         Ok(token_id) => {
             let current_time = pic.get_time().as_nanos_since_unix_epoch();
             let max_calls = 5; // SLIDING_WINDOW_CALLS
-            let window_duration_ms = Duration::from_millis(60).as_nanos() as u64; // SLIDING_WINDOW_DURATION_MS
 
             // Make calls up to the limit
             for i in 0..max_calls {
@@ -2860,7 +1513,6 @@ fn test_icrc37_approve_tokens_sliding_window_rate_limit() {
 
                 // Advance time slightly between calls to ensure they're recorded
                 pic.advance_time(Duration::from_nanos(1_000));
-                tick_n_blocks(pic, 5);
             }
 
             // Try one more call - this should fail due to rate limiting
@@ -2898,8 +1550,7 @@ fn test_icrc37_approve_tokens_sliding_window_rate_limit() {
             }
 
             // Advance time beyond the window duration
-            pic.advance_time(Duration::from_millis(window_duration_ms + 1000));
-            tick_n_blocks(pic, 10);
+            pic.advance_time(PAST_THE_RATE_WINDOW);
 
             // Try another call - this should succeed again
             let approval_info = icrc37::ApprovalInfo {
@@ -2910,7 +1561,7 @@ fn test_icrc37_approve_tokens_sliding_window_rate_limit() {
                 from_subaccount: None,
                 expires_at: None,
                 memo: None,
-                created_at_time: current_time,
+                created_at_time: pic.get_time().as_nanos_since_unix_epoch(),
             };
 
             let approve_args = vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
@@ -2925,11 +1576,8 @@ fn test_icrc37_approve_tokens_sliding_window_rate_limit() {
                     println!("Success after window reset: {:?}", result);
                 }
                 ApproveTokenResult::Err(error) => {
-                    if format!("{:?}", error).contains("Rate limit exceeded") {
-                        println!("Unexpected error after window reset: {:?}", error);
-                        panic!("Should succeed after rate limit window resets");
-                    } else {
-                    }
+                    println!("Unexpected error after window reset: {:?}", error);
+                    panic!("Should succeed after rate limit window resets");
                 }
             }
         }
@@ -2961,8 +1609,6 @@ fn token_with_collection_approval(
         create_default_metadata(),
     )
     .expect("mint");
-    pic.advance_time(Duration::from_secs(1));
-    tick_n_blocks(pic, 5);
 
     let now = pic.get_time().as_nanos_since_unix_epoch();
     let approved = icrc37_approve_collection(
@@ -2987,8 +1633,6 @@ fn token_with_collection_approval(
         approved[0],
         Some(icrc37::icrc37_approve_collection::ApproveCollectionResult::Ok(_))
     ));
-    pic.advance_time(Duration::from_secs(1));
-    tick_n_blocks(pic, 5);
     token_id
 }
 
@@ -3012,102 +1656,6 @@ fn is_approved(
             token_id: token_id.clone(),
         }],
     )[0]
-}
-
-#[test]
-fn test_icrc37_is_approved_reports_a_collection_approval() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-    let token_id = token_with_collection_approval(
-        pic,
-        controller,
-        collection_canister_id,
-        nft_owner1,
-        nft_owner2,
-        None,
-    );
-
-    assert!(is_approved(pic, controller, collection_canister_id, nft_owner2, &token_id));
-    assert!(!is_approved(
-        pic,
-        controller,
-        collection_canister_id,
-        random_principal(),
-        &token_id
-    ));
-}
-
-#[test]
-fn test_icrc37_is_approved_ignores_an_expired_collection_approval() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-    let token_id = token_with_collection_approval(
-        pic,
-        controller,
-        collection_canister_id,
-        nft_owner1,
-        nft_owner2,
-        Some(Duration::from_secs(60)),
-    );
-    assert!(is_approved(pic, controller, collection_canister_id, nft_owner2, &token_id));
-
-    pic.advance_time(Duration::from_secs(120));
-    tick_n_blocks(pic, 5);
-
-    assert!(!is_approved(pic, controller, collection_canister_id, nft_owner2, &token_id));
-}
-
-#[test]
-fn test_icrc37_is_approved_drops_a_collection_approval_once_the_token_moves() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
-    let token_id = token_with_collection_approval(
-        pic,
-        controller,
-        collection_canister_id,
-        nft_owner1,
-        nft_owner2,
-        None,
-    );
-
-    let new_holder = random_principal();
-    let transferred = icrc7_transfer(
-        pic,
-        nft_owner1,
-        collection_canister_id,
-        &vec![icrc7::TransferArg {
-            to: Account {
-                owner: new_holder,
-                subaccount: None,
-            },
-            token_id: token_id.clone(),
-            memo: None,
-            from_subaccount: None,
-            created_at_time: Some(pic.get_time().as_nanos_since_unix_epoch()),
-        }],
-    );
-    assert!(transferred[0].as_ref().is_some_and(|result| result.is_ok()));
-    tick_n_blocks(pic, 5);
-
-    assert!(!is_approved(pic, controller, collection_canister_id, nft_owner2, &token_id));
 }
 
 /// `spender` moves `token_id` out of `from` to `to` with icrc37_transfer_from.
@@ -3140,13 +1688,11 @@ fn transfer_from(
         }],
     )
     .expect("icrc37_transfer_from");
-    pic.advance_time(Duration::from_secs(1));
-    tick_n_blocks(pic, 5);
     results.remove(0).expect("one result")
 }
 
 #[test]
-fn test_icrc37_token_approval_ends_when_the_holder_transfers_the_token() {
+fn test_icrc37_approvals_follow_the_holder() {
     let mut test_env: TestEnv = default_test_setup();
     let TestEnv {
         ref mut pic,
@@ -3155,10 +1701,80 @@ fn test_icrc37_token_approval_ends_when_the_holder_transfers_the_token() {
         nft_owner1,
         nft_owner2,
     } = test_env;
+    // Collection approvals are kept per holder, so each section below has a
+    // holder of its own. nft_owner2 is the spender throughout.
+
+    // is_approved reports a collection approval.
+    let token_id = token_with_collection_approval(
+        pic,
+        controller,
+        collection_canister_id,
+        nft_owner1,
+        nft_owner2,
+        None,
+    );
+    assert!(is_approved(pic, controller, collection_canister_id, nft_owner2, &token_id));
+    assert!(!is_approved(
+        pic,
+        controller,
+        collection_canister_id,
+        random_principal(),
+        &token_id
+    ));
+
+    // is_approved ignores an expired collection approval.
+    let token_id = token_with_collection_approval(
+        pic,
+        controller,
+        collection_canister_id,
+        random_principal(),
+        nft_owner2,
+        Some(Duration::from_secs(60)),
+    );
+    assert!(is_approved(pic, controller, collection_canister_id, nft_owner2, &token_id));
+
+    pic.advance_time(Duration::from_secs(120));
+    pic.tick();
+
+    assert!(!is_approved(pic, controller, collection_canister_id, nft_owner2, &token_id));
+
+    // is_approved drops a collection approval once the token moves.
+    let holder = random_principal();
+    let token_id = token_with_collection_approval(
+        pic,
+        controller,
+        collection_canister_id,
+        holder,
+        nft_owner2,
+        None,
+    );
+
+    let new_holder = random_principal();
+    let transferred = icrc7_transfer(
+        pic,
+        holder,
+        collection_canister_id,
+        &vec![icrc7::TransferArg {
+            to: Account {
+                owner: new_holder,
+                subaccount: None,
+            },
+            token_id: token_id.clone(),
+            memo: None,
+            from_subaccount: None,
+            created_at_time: Some(pic.get_time().as_nanos_since_unix_epoch()),
+        }],
+    );
+    assert!(transferred[0].as_ref().is_some_and(|result| result.is_ok()));
+
+    assert!(!is_approved(pic, controller, collection_canister_id, nft_owner2, &token_id));
+
+    // A token approval ends when the holder transfers the token.
+    let holder = random_principal();
     let token_id = mint_nft(
         pic,
         Account {
-            owner: nft_owner1,
+            owner: holder,
             subaccount: None,
         },
         controller,
@@ -3166,12 +1782,10 @@ fn test_icrc37_token_approval_ends_when_the_holder_transfers_the_token() {
         create_default_metadata(),
     )
     .expect("mint");
-    pic.advance_time(Duration::from_secs(1));
-    tick_n_blocks(pic, 5);
     let created_at_time = pic.get_time().as_nanos_since_unix_epoch();
     let approved = icrc37_approve_tokens(
         pic,
-        nft_owner1,
+        holder,
         collection_canister_id,
         &vec![icrc37::icrc37_approve_tokens::ApproveTokenArg {
             token_id: token_id.clone(),
@@ -3189,14 +1803,12 @@ fn test_icrc37_token_approval_ends_when_the_holder_transfers_the_token() {
     )
     .expect("approve the token");
     assert!(matches!(approved[0], Some(ApproveTokenResult::Ok(_))));
-    pic.advance_time(Duration::from_secs(1));
-    tick_n_blocks(pic, 5);
 
     let new_holder = random_principal();
     let created_at_time = pic.get_time().as_nanos_since_unix_epoch();
     let transferred = icrc7_transfer(
         pic,
-        nft_owner1,
+        holder,
         collection_canister_id,
         &vec![icrc7::TransferArg {
             to: Account {
@@ -3210,8 +1822,6 @@ fn test_icrc37_token_approval_ends_when_the_holder_transfers_the_token() {
         }],
     );
     assert!(transferred[0].as_ref().is_some_and(|result| result.is_ok()));
-    pic.advance_time(Duration::from_secs(1));
-    tick_n_blocks(pic, 5);
 
     assert!(!is_approved(pic, controller, collection_canister_id, nft_owner2, &token_id));
     let taken = transfer_from(
@@ -3231,30 +1841,21 @@ fn test_icrc37_token_approval_ends_when_the_holder_transfers_the_token() {
         ),
         "the earlier holder's spender took the token: {taken:?}"
     );
-}
 
-#[test]
-fn test_icrc37_collection_approval_survives_moving_one_of_the_holders_tokens() {
-    let mut test_env: TestEnv = default_test_setup();
-    let TestEnv {
-        ref mut pic,
-        collection_canister_id,
-        controller,
-        nft_owner1,
-        nft_owner2,
-    } = test_env;
+    // A collection approval survives moving one of the holder's tokens.
+    let holder = random_principal();
     let first = token_with_collection_approval(
         pic,
         controller,
         collection_canister_id,
-        nft_owner1,
+        holder,
         nft_owner2,
         None,
     );
     let second = mint_nft(
         pic,
         Account {
-            owner: nft_owner1,
+            owner: holder,
             subaccount: None,
         },
         controller,
@@ -3262,18 +1863,16 @@ fn test_icrc37_collection_approval_survives_moving_one_of_the_holders_tokens() {
         create_default_metadata(),
     )
     .expect("mint");
-    pic.advance_time(Duration::from_secs(1));
-    tick_n_blocks(pic, 5);
 
     let buyer = random_principal();
-    let moved = transfer_from(pic, collection_canister_id, nft_owner2, nft_owner1, buyer, &first);
+    let moved = transfer_from(pic, collection_canister_id, nft_owner2, holder, buyer, &first);
     assert!(
         matches!(moved, icrc37::icrc37_transfer_from::TransferFromResult::Ok(_)),
         "{moved:?}"
     );
 
     assert!(is_approved(pic, controller, collection_canister_id, nft_owner2, &second));
-    let moved = transfer_from(pic, collection_canister_id, nft_owner2, nft_owner1, buyer, &second);
+    let moved = transfer_from(pic, collection_canister_id, nft_owner2, holder, buyer, &second);
     assert!(
         matches!(moved, icrc37::icrc37_transfer_from::TransferFromResult::Ok(_)),
         "{moved:?}"

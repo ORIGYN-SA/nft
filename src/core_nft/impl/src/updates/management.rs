@@ -4,6 +4,7 @@ use crate::guards::{
     caller_has_update_metadata_permission, caller_has_update_uploads_permission, GuardManagement,
 };
 use crate::state::{icrc3_add_transaction, mutate_state, read_state, InternalFilestorageData};
+use crate::updates::built_in_uploads;
 use crate::types::metadata::__METADATA;
 use crate::types::nft::Icrc7Token;
 use crate::utils::{check_memo, check_metadata_batch, update_token_meta};
@@ -758,6 +759,12 @@ pub async fn burn_nft(token_id: Nat) -> management::burn_nft::Response {
         files
     });
 
+    // Files kept in this collection's own memory are freed with the token
+    // below; only those in a storage canister need a call.
+    let (built_in_files, private_files): (Vec<_>, Vec<_>) = private_files
+        .into_iter()
+        .partition(|(canister_id, _)| built_in_uploads::is_built_in(*canister_id));
+
     let mut sub_canister_manager = read_state(|state| state.data.sub_canister_manager.clone());
     for (canister_id, storage_path) in private_files {
         if let Some(canister) = sub_canister_manager.get_canister(canister_id) {
@@ -775,7 +782,13 @@ pub async fn burn_nft(token_id: Nat) -> management::burn_nft::Response {
             .private_content_system
             .nft_private
             .remove(&token_id);
+        for (_, storage_path) in &built_in_files {
+            state.data.built_in_store.discard_file(storage_path);
+        }
     });
+    if !built_in_files.is_empty() {
+        crate::built_in_storage::release_now_or_later();
+    }
 
     Ok(())
 }
@@ -797,6 +810,10 @@ pub async fn init_upload(data: core_nft_api::InitUploadArgs) -> core_nft_api::In
             .public_content_system
             .init_upload_validate(&data.file_path, data.file_size)
     })?;
+
+    if read_state(|state| state.data.built_in_storage) {
+        return built_in_uploads::init_upload(data);
+    }
 
     let timestamp = ic_cdk::api::time();
     let mut sub_canister_manager = read_state(|state| state.data.sub_canister_manager.clone());
@@ -869,6 +886,10 @@ pub async fn store_chunk(data: management::store_chunk::Args) -> management::sto
         }
     };
 
+    if built_in_uploads::is_built_in(canister_id) {
+        return built_in_uploads::store_chunk(data);
+    }
+
     let canister: StorageCanister = match read_state(|state| {
         state
             .data
@@ -883,6 +904,9 @@ pub async fn store_chunk(data: management::store_chunk::Args) -> management::sto
                     .public_content_system
                     .temp_file_cache
                     .remove(&data.file_path);
+                // init_upload records the path here too; left behind, it
+                // would refuse the same path with FileAlreadyExists.
+                state.internal_filestorage.remove(&data.file_path);
             });
             return Err(
                 management::store_chunk::StoreChunkError::StorageCanisterError(
@@ -924,25 +948,23 @@ pub async fn finalize_upload(data: finalize_upload::Args) -> finalize_upload::Re
             .public_content_system
             .get_public_file_by_path(&data.file_path)
     }) {
-        Some(data) => match data.state {
-            UploadState::Init | UploadState::ReuploadInit | UploadState::InitReupload => {
-                return Err(finalize_upload::FinalizeUploadError::UploadNotStarted);
-            }
-            UploadState::InProgress
-            | UploadState::ChunkReupload
-            | UploadState::FinalizeReupload => (
+        Some(data) => {
+            let expected_chunks = data.pending_upload.as_ref().map(|p| p.expected_chunks);
+            finalize_gate(&data.state, expected_chunks)?;
+            (
                 data.created_at_ns,
                 data.storage_path,
                 data.storage_canister_id,
-            ),
-            UploadState::Finalized => {
-                return Err(finalize_upload::FinalizeUploadError::UploadAlreadyFinalized);
-            }
-        },
+            )
+        }
         None => {
             return Err(finalize_upload::FinalizeUploadError::UploadNotStarted);
         }
     };
+
+    if built_in_uploads::is_built_in(canister_id) {
+        return built_in_uploads::finalize_upload(data, media_path, init_timestamp);
+    }
 
     let canister: StorageCanister = match read_state(|state| {
         state
@@ -958,6 +980,9 @@ pub async fn finalize_upload(data: finalize_upload::Args) -> finalize_upload::Re
                     .public_content_system
                     .temp_file_cache
                     .remove(&data.file_path);
+                // init_upload records the path here too; left behind, it
+                // would refuse the same path with FileAlreadyExists.
+                state.internal_filestorage.remove(&data.file_path);
             });
             return Err(finalize_upload::FinalizeUploadError::StorageCanisterError(
                 "Storage canister not found. Cancelling the upload.".to_string(),
@@ -1027,12 +1052,33 @@ pub async fn finalize_upload(data: finalize_upload::Args) -> finalize_upload::Re
     Ok(finalize_upload::FinalizeUploadResp { url })
 }
 
+/// Whether an upload in `state` can be finalized now.
+///
+/// An upload leaves `Init` with its first chunk, and an empty file has none:
+/// it declares zero chunks and is finished while still in `Init`.
+fn finalize_gate(
+    state: &UploadState,
+    expected_chunks: Option<usize>,
+) -> Result<(), finalize_upload::FinalizeUploadError> {
+    match state {
+        UploadState::Init if expected_chunks == Some(0) => Ok(()),
+        UploadState::Init | UploadState::ReuploadInit | UploadState::InitReupload => {
+            Err(finalize_upload::FinalizeUploadError::UploadNotStarted)
+        }
+        UploadState::InProgress | UploadState::ChunkReupload | UploadState::FinalizeReupload => {
+            Ok(())
+        }
+        UploadState::Finalized => Err(finalize_upload::FinalizeUploadError::UploadAlreadyFinalized),
+    }
+}
+
 /// Settings fixed when the collection was installed. Public, so indexers and
 /// backups can tell how a collection treats its tokens.
 #[query]
 pub fn get_collection_settings() -> management::get_collection_settings::Response {
     read_state(|state| management::get_collection_settings::CollectionSettings {
         permanent: state.data.permanent,
+        built_in_storage: state.data.built_in_storage,
     })
 }
 
@@ -1145,6 +1191,10 @@ pub async fn cancel_upload(data: cancel_upload::Args) -> cancel_upload::Response
         }
     };
 
+    if built_in_uploads::is_built_in(canister_id) {
+        return built_in_uploads::cancel_upload(data, key_to_remove);
+    }
+
     let canister: StorageCanister = match read_state(|state| {
         state
             .data
@@ -1256,4 +1306,40 @@ pub fn __get_public_entry_test(
             .get_nft_public_entry(args.token_id, &args.entry_name)
             .map_err(|e| e.to_string())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{finalize_gate, finalize_upload::FinalizeUploadError, UploadState};
+
+    #[test]
+    fn an_empty_file_finalizes_from_init() {
+        assert!(finalize_gate(&UploadState::Init, Some(0)).is_ok());
+    }
+
+    #[test]
+    fn a_file_with_chunks_does_not_finalize_before_its_first_chunk() {
+        assert!(matches!(
+            finalize_gate(&UploadState::Init, Some(1)),
+            Err(FinalizeUploadError::UploadNotStarted)
+        ));
+        assert!(matches!(
+            finalize_gate(&UploadState::Init, None),
+            Err(FinalizeUploadError::UploadNotStarted)
+        ));
+        assert!(matches!(
+            finalize_gate(&UploadState::ReuploadInit, Some(0)),
+            Err(FinalizeUploadError::UploadNotStarted)
+        ));
+    }
+
+    #[test]
+    fn uploads_in_progress_finalize_and_finished_ones_do_not() {
+        assert!(finalize_gate(&UploadState::InProgress, Some(3)).is_ok());
+        assert!(finalize_gate(&UploadState::ChunkReupload, Some(3)).is_ok());
+        assert!(matches!(
+            finalize_gate(&UploadState::Finalized, None),
+            Err(FinalizeUploadError::UploadAlreadyFinalized)
+        ));
+    }
 }
